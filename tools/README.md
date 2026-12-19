@@ -14,6 +14,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 | Task | Location |
 |---|---|
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) |
+| Rewrite a Mistral 5 Nano v4 artifact with INT8 dense matrices/head (`q8_g128_fp16`, opt-in lossy; `--device cpu` default) | [`convert/requantize_mistral5_int8.py`](convert/requantize_mistral5_int8.py) |
 | Convert a Basalt Flash-Next pack and serving JSON | [`convert/basalt.py`](convert/basalt.py), [`convert/basalt_config.py`](convert/basalt_config.py); [guide](https://iamwavecut.github.io/ninfer-all/docs/basalt-conversion.html) |
 | Repack or verify v3 and v4 artifacts | [Package tool](artifact/pack.py), [expert order](artifact/order.py) and [PLE import](artifact/import_table.py) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |

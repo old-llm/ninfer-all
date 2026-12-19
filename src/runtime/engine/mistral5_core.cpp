@@ -1,5 +1,6 @@
 #include "runtime/engine/mistral5_core.h"
 
+#include "core/cpu_spin_pool.h"
 #include "core/startup.h"
 #include "models/expert_profile.h"
 #include "runtime/contract/lookup_draft.h"
@@ -9,6 +10,7 @@
 #include "runtime/engine/weight_values.h"
 
 #include <set>
+#include <string_view>
 
 namespace ninfer::runtime {
 namespace {
@@ -87,9 +89,27 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     if (options.expert_residency == ExpertResidency::Device &&
         (hybrid.dma_share || hybrid.cpu_threads || !hybrid.record_profile.empty() ||
-         !hybrid.routing_profile.empty())) {
-        throw std::invalid_argument("Expert DMA shares, CPU threads and routing profiles require "
-                                    "host or disk experts (--expert-residency host|disk)");
+         !hybrid.routing_profile.empty() || !hybrid.cpu_cores.empty() ||
+         !hybrid.service_cpus.empty())) {
+        throw std::invalid_argument("Expert DMA shares, CPU threads, CPU cores, service CPUs and "
+                                    "routing profiles require host or disk experts "
+                                    "(--expert-residency host|disk)");
+    }
+    if (!hybrid.cpu_cores.empty()) {
+        const std::vector<int> cpu_cores = parse_cpu_list(hybrid.cpu_cores);
+        if (cpu_cores.empty()) {
+            throw std::invalid_argument("--expert-cpu-cores takes a CPU list such as 1,2,6-20");
+        }
+        if (core_cpus_for(cpu_cores).empty()) {
+            throw std::invalid_argument(
+                "--expert-cpu-cores selects no physical core this process may run on");
+        }
+    }
+    if (!hybrid.service_cpus.empty()) { (void)parse_service_cpus(hybrid.service_cpus); }
+    CpuLayout cpu_layout;
+    if (options.expert_residency != ExpertResidency::Device) {
+        cpu_layout = configured_cpu_layout({hybrid.cpu_cores, hybrid.cpu_threads,
+                                            hybrid.service_cpus});
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
@@ -140,6 +160,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     Options run;
     run.max_context   = options.max_context;
+    // --kv-resident: default 65536 with host or disk experts (measured 98.1 vs 92.9 tok/s at a
+    // 64K prompt against 32768), all positions otherwise; a number below max_context streams the
+    // sparse-attention layers' rows from pinned host memory and gathers the selected non-resident
+    // rows a narrow call reads.
+    const std::uint32_t resident = options.kv_resident_positions.value_or(
+        options.expert_residency == ExpertResidency::Device ? 0U : 65536U);
+    run.kv_resident = resident < options.max_context ? resident : 0U;
     run.kv_form       = form;
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
@@ -151,6 +178,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_cache_bytes = options.expert_cache_bytes;
     run.expert_dma_share   = hybrid.dma_share;
     run.expert_cpu_threads = hybrid.cpu_threads;
+    run.expert_cpu_cores    = hybrid.cpu_cores;
+    run.expert_service_cpus = hybrid.service_cpus;
     run.disk               = {hybrid.mirror, hybrid.direct};
     if (!model->banks.empty()) {
         const std::vector<std::size_t> widths(model->banks.size(), experts);
@@ -158,19 +187,38 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                              "mistral5", widths, reader.directory().expert_counts);
     }
     // Experts on the GPU take chunks of up to 8192 tokens: each expert then multiplies four times
-    // the rows a launch. Host and disk experts keep 2048, whose routes size the transfer buffers
-    // that would otherwise come out of the expert cache.
-    const std::uint32_t widest = model->banks.empty() ? 8192U : 2048U;
-    const auto ceiling = std::min({widest, options.prefill_chunk ? options.prefill_chunk : widest,
-                                   std::max(256U, options.max_context)});
-    for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+    // the rows a launch. Host and disk experts default to 2048, whose routes size the transfer
+    // buffers and workspace that would otherwise come out of the expert cache; an explicit
+    // --prefill-chunk may ask for up to 8192, and the loop halves the chunk when an allocation
+    // does not fit.
+    const std::uint32_t automatic = model->banks.empty() ? 8192U : 2048U;
+    const std::uint32_t requested =
+        options.prefill_chunk ? options.prefill_chunk : automatic;
+    const auto ceiling =
+        std::min({std::uint32_t(8192U), requested, std::max(256U, options.max_context)});
+    std::uint32_t chunk = ceiling;
+    for (;; chunk = std::max(256U, chunk / 2)) {
         run.prefill_chunk = chunk;
         try {
             instance->executor = std::make_unique<Executor>(*model, device, run);
             break;
         } catch (const DeviceMemoryExhausted&) {
             if (chunk <= 256) { throw; }
+        } catch (const std::invalid_argument& error) {
+            // An explicit expert cache that fit beside a smaller chunk: the delivery reports it as
+            // a refused cache size rather than a bare allocation failure.
+            const std::string_view what(error.what());
+            if (!options.expert_cache_bytes ||
+                what.rfind("expert delivery: cache needs ", 0) != 0 || chunk <= 256) {
+                throw;
+            }
         }
+    }
+    if (chunk < ceiling) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano: prompt chunk reduced to %u rows to fit device memory "
+                           "(--prefill-chunk asked for %u)",
+                           chunk, ceiling);
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -187,6 +235,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         "Mistral 5 Nano, %u sequences, %u prompt rows%s, %.0f MiB state, %.0f MiB expert cache",
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         double(memory.experts.cache_bytes) / 1048576);
+    if (run.kv_resident != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Nano: KV streamed from pinned host memory, %u positions "
+                           "resident on the device a layer",
+                           run.kv_resident);
+    }
     if (!model->banks.empty()) {
         const auto cpu = instance->executor->expert_cpu_description();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -196,6 +250,19 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                : ("split between copies and " + cpu +
                                   (hybrid.dma_share ? " (fixed share)" : " (by measured speeds)"))
                                      .c_str());
+        if (options.expert_residency != ExpertResidency::Device && !cpu_layout.aux_cpus.empty()) {
+            std::string aux;
+            for (std::size_t i = 0; i < cpu_layout.aux_cpus.size() && i < 2; ++i) {
+                if (!aux.empty()) { aux += ','; }
+                aux += std::to_string(cpu_layout.aux_cpus[i]);
+            }
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "Mistral 5 Nano: %u CPU workers pinned to %zu cores; hot runtime "
+                               "threads %s",
+                               cpu_layout.worker_threads, cpu_layout.worker_cores.size(),
+                               cpu_layout.pin_aux ? ("pinned to CPUs " + aux).c_str()
+                                                  : "unpinned (service pinning off)");
+        }
     }
     ConstructedMistral5 out;
     const auto& stats          = model->storage_stats();

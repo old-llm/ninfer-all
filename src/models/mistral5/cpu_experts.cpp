@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ninfer::models::mistral5 {
@@ -17,6 +18,25 @@ namespace {
 
 // Rows per task are a multiple of 16: 64 bytes of FP32 outputs.
 constexpr int kRowQuantum = 16;
+
+// Tasks per pool thread a phase is cut into: 16 keeps the tail (a phase finishing with some
+// threads idle on their last task, measured with 4-12 threads and 10-30 experts) under
+// ~3% instead of 8-17% with the generic 3; more tasks cost about 0.05 us of a claim each.
+// NINFER_EXPERT_TASKS_PER_THREAD overrides it (3 restores the generic target) for one-build A/B.
+double row_tasks_per_thread() {
+    static const double selected = [] {
+        const char* const env = std::getenv("NINFER_EXPERT_TASKS_PER_THREAD");
+        if (env != nullptr) {
+            char* end = nullptr;
+            const double value = std::strtod(env, &end);
+            if (end != env && *end == '\0' && std::isfinite(value) && value > 0.0) {
+                return value;
+            }
+        }
+        return 16.0;
+    }();
+    return selected;
+}
 
 template <class Job>
 void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
@@ -112,7 +132,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const int k = up ? latent : width, n = up ? width : latent;
         std::vector<RowPart> parts;
         for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
-        const auto tasks = row_tasks(parts, threads, kRowQuantum);
+        const auto tasks = row_tasks(parts, threads, kRowQuantum, row_tasks_per_thread());
         run(work.pool, tasks.size(), [&](std::size_t index) {
             const RowTask& task = tasks[index];
             const Group& g      = groups_[task.part];

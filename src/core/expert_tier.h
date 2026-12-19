@@ -45,6 +45,30 @@ struct ExpertTierOptions {
     float min_gain      = 2.0F;
     float min_count     = 2.0F;
     float gain_ratio    = 1.5F;
+    // A prompt's routes accumulate across all its wide calls (a long prompt's chunks) without
+    // rescaling; settle() first scales each layer down to its steady sum, so the cache becomes the
+    // prompt's most routed experts over the whole prompt. Without this, each chunk rescales the
+    // layer to the steady sum and a long prompt's counts follow its last chunk alone.
+    bool prompt_accumulate = false;
+    // Thresholds settle() uses when nonnegative (a Mistral 5 pool has 512 experts a layer and
+    // top-10 routes: the round's thresholds, in the steady sum's units, admit few prompt
+    // experts); negative: the round's own.
+    float settle_gain_ratio = -1.0F;
+    float settle_min_gain   = -1.0F;
+    float settle_min_count  = -1.0F;
+    // At most this many settle swaps; 0: every swap the settle rule admits.
+    std::uint32_t settle_swaps = 0;
+    // With prompt_accumulate: the weight of a prompt's route shares against the counts held before
+    // the prompt (the profile seed, or the counts after earlier requests) when settle() combines
+    // them; 1: prompt only (old behaviour), 0: prior only. Each side's shares are scaled to the
+    // steady sum so the two are comparable however many chunks the prompt had.
+    float prompt_weight = 1.0F;
+    // Whether settle() returns the swaps that place the combined counts; false only refreshes the
+    // counts (dynamic replacement then happens through rounds and admissions).
+    bool prompt_settle = true;
+    // Whether a round or settle fills free slots from the tier (an H2D copy); false leaves free
+    // slots to the admissions, which put a miss the call already copies there.
+    bool swap_free_slots = true;
 };
 
 class ExpertTier {
@@ -112,7 +136,8 @@ private:
         State state = State::Out;
     };
     void refresh_cold();
-    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap) const;
+    [[nodiscard]] std::vector<Swap> round_swaps(std::size_t cap, float gain_ratio, float min_gain,
+                                                float min_count, bool fill_free) const;
     [[nodiscard]] std::size_t index(std::size_t layer, std::int32_t expert) const;
 
     ExpertTierOptions options_;
@@ -130,6 +155,11 @@ private:
     static constexpr std::size_t kColdOrdered = 512;
     void order_cold(std::uint32_t pool, std::size_t at);
     std::vector<std::uint32_t> layer_of_; // by entry
+    std::vector<float> prompt_per_pass_;  // a layer's scale as its accumulated prompt ended
+    std::vector<float> prior_;            // counts held before the prompt's first chunk, per entry
+    std::vector<float> prompt_acc_;       // the prompt's accumulated routes, per entry
+    std::vector<double> prompt_sum_;      // per layer: sum of prompt_acc_ (routes since the prompt began)
+    std::vector<double> prior_sum_;       // per layer: sum of prior_
     std::uint32_t passes_ = 0;
 };
 

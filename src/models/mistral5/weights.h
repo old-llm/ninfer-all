@@ -12,13 +12,16 @@ inline constexpr char pattern[] =
 
 using Weight = const void*;
 
-// A matrix in BF16 words, or in the same words in 12 bits each (QType::BF16_C12_G256).
+// A matrix in BF16 words, in the same words in 12 bits each (QType::BF16_C12_G256), or as
+// symmetric INT8 with one FP16 scale per 128 columns (QType::Q8_G128_FP16, row_split_k128_v1).
 struct Matrix {
     Weight data{};
     bool coded          = false;
+    bool q8             = false;
     std::int64_t values = 0; // rows times columns
 
     explicit operator bool() const { return data; }
+    bool encoded() const { return coded || q8; }
 };
 
 struct Connection {

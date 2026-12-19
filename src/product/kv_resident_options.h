@@ -1,7 +1,7 @@
 #pragma once
 
 // --kv-resident, which ninfer, ninfer-serve and ninfer-perplexity share: how much of each
-// Qwen3.8-Flash-Next sparse-attention layer's KV stays in device memory.
+// Mistral 5 or Qwen3.8-Flash-Next sparse-attention layer's KV stays in device memory.
 
 #include <charconv>
 #include <cstdint>
@@ -15,13 +15,13 @@ namespace ninfer::product {
 
 // The help lines, in the 32-column layout of ninfer's and ninfer-serve's help.
 inline constexpr const char* kKvResidentHelp =
-    "  --kv-resident N|all|auto      Qwen4/Flash-Next: positions of each sparse-\n"
+    "  --kv-resident N|all|auto      Mistral 5/Qwen4/Flash-Next: positions of each\n"
     "                                attention layer's KV a sequence keeps on the GPU;\n"
     "                                a longer context keeps that KV in pinned RAM and\n"
     "                                the GPU the blocks it reads, freeing memory for\n"
     "                                experts (auto: 32768 with host or disk experts,\n"
-    "                                all with TP or sealed KV, auto-fit for device\n"
-    "                                experts)\n";
+    "                                Mistral 5: 65536; all with TP or sealed KV, auto-fit\n"
+    "                                for device experts)\n";
 
 // Applies `option` when it is --kv-resident, taking its argument from `value()`; false leaves it
 // to the caller.

@@ -23,9 +23,9 @@ struct Model {
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
-    bool coded = false; // some matrix is (Matrix::coded)
-    // Values of the largest coded matrix but the head, which a wide call decodes whole.
-    std::int64_t coded_values = 0;
+    bool encoded = false; // some matrix is coded (12-bit) or INT8
+    // Values of the largest encoded matrix but the head, which a wide call decodes whole.
+    std::int64_t encoded_values = 0;
 
     struct Vision {
         struct Block {

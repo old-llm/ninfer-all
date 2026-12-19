@@ -98,6 +98,8 @@ Q4_G64_FP16 = QuantFormat("q4_g64_fp16", 4, 64, -8, 7)
 Q5_G64_FP16 = QuantFormat("q5_g64_fp16", 5, 64, -16, 15)
 Q6_G64_FP16 = QuantFormat("q6_g64_fp16", 6, 64, -32, 31)
 Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
+# Symmetric INT8 codes in [-127, 127] with one binary16 multiplier per 128 columns.
+Q8_G128_FP16 = QuantFormat("q8_g128_fp16", 8, 128, -127, 127)
 # OCP MXFP8: E4M3FN codes with one E8M0 exponent scale byte per 32 columns.
 MXFP8 = QuantFormat("mxfp8", 8, 32, 0, 255, scale_bytes=1)
 # Ternary: two-bit two's-complement codes over {-1, 0, +1} (0b10 is outside the language),
@@ -154,6 +156,7 @@ QUANT_FORMATS = MappingProxyType(
             Q5_G64_FP16,
             Q6_G64_FP16,
             Q8_G32_FP16,
+            Q8_G128_FP16,
             MXFP8,
             T2_G128_FP16,
         )

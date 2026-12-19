@@ -84,15 +84,22 @@ std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesyste
         const auto object = ref.binding.parts.front().object;
         Weight* data      = nullptr;
         if constexpr (matrix) {
-            const QType stored = reader.geometry(object).format;
-            slot.coded         = stored == QType::BF16_C12_G256;
-            slot.values        = std::int64_t(shape[0]) * shape[1];
-            if (!slot.coded && stored != QType::BF16) {
-                throw artifact::ArtifactError(name + " needs BF16 words, plain or in 12 bits each");
+            const auto geometry = reader.geometry(object);
+            const QType stored  = geometry.format;
+            slot.coded          = stored == QType::BF16_C12_G256;
+            slot.q8             = stored == QType::Q8_G128_FP16;
+            slot.values         = std::int64_t(shape[0]) * shape[1];
+            if (slot.q8 && (geometry.layout != QuantLayout::RowSplit || shape[1] % 128)) {
+                throw artifact::ArtifactError(
+                    name + " needs INT8 columns in groups of 128 in the row-split layout");
             }
-            out.coded |= slot.coded;
-            if (slot.coded && name != "output/weight") {
-                out.coded_values = std::max(out.coded_values, slot.values);
+            if (!slot.coded && !slot.q8 && stored != QType::BF16) {
+                throw artifact::ArtifactError(
+                    name + " needs BF16 words, 12-bit codes or INT8 groups of 128");
+            }
+            out.encoded |= slot.encoded();
+            if (slot.encoded() && name != "output/weight") {
+                out.encoded_values = std::max(out.encoded_values, slot.values);
             }
             data = &slot.data;
         } else {

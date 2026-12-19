@@ -47,6 +47,7 @@ constexpr std::array kFormats = {
     std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
     std::pair{QType::BF16_C12_G256, std::string_view{"bf16_c12_g256"}},
     std::pair{QType::BF16_C12_G320, std::string_view{"bf16_c12_g320"}},
+    std::pair{QType::Q8_G128_FP16, std::string_view{"q8_g128_fp16"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},

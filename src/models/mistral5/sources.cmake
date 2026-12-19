@@ -25,7 +25,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set(mistral5_avx2 /arch:AVX2)
     set(mistral5_avx512 /arch:AVX512)
   else()
-    set(mistral5_avx2 -mavx2 -mfma ${mistral5_cpu_flags})
+    set(mistral5_avx2 -mavx2 -mfma -mf16c ${mistral5_cpu_flags})
     set(mistral5_avx512 ${mistral5_avx2} -mavx512f)
   endif()
   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/cpu_rows_avx2.cpp"

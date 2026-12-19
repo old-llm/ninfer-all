@@ -488,6 +488,15 @@ struct HybridExpertOptions {
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
     std::uint32_t cpu_threads = 0; // automatic (pool_cpu_count), or 1..256 within Windows affinity
+    // Mistral 5 Nano host/disk experts: logical CPUs the CPU pool pins one worker per physical
+    // core to (a list such as "0-7,16"); must lie within the process affinity mask. Empty: one per
+    // allowed physical core, or NINFER_EXPERT_CPU_CORES when that is set.
+    std::string cpu_cores;
+    // Mistral 5 Nano host/disk experts: auto (default), off/none (leave the host expert service,
+    // GPU handshake and other hot runtime threads unpinned), or a CPU list such as "21,22". The
+    // automatic layout puts them on physical cores no pool worker uses (the last two cores not
+    // taken by the pool, e.g. 21 and 22 with --expert-cpu-threads 17 on cpuset 0-2,6-22,24-26,30-46).
+    std::string service_cpus;
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
@@ -663,11 +672,13 @@ struct EngineOptions {
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
     // 176 MiB); the block selection follows the stored keys.
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
-    // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
-    // device memory. A longer context streams those layers: their KV lives in pinned host memory
-    // and the device keeps the blocks the indexer selected most recently, which leaves the rest
-    // of the device memory to the expert cache. Unset: kDefaultKvResidentPositions with host or
-    // disk experts, every position with device experts; 0 keeps every position.
+    // Mistral 5 Nano and Qwen3.8-Flash-Next: positions of each sparse-attention layer's KV a
+    // sequence keeps in device memory. A longer context streams those layers: their KV lives in
+    // pinned host memory (Mistral 5 keeps every position's index keys in a device array and gathers
+    // the selected non-resident rows; Flash-Next keeps the blocks the indexer selected most
+    // recently), which leaves the rest of the device memory to the expert cache. Unset:
+    // kDefaultKvResidentPositions with host or disk experts, every position with device experts;
+    // 0 keeps every position.
     std::optional<std::uint32_t> kv_resident_positions;
     std::uint32_t max_context          = 2048; // Logical ceiling of one request or score window.
     // Past the model's native window (max_position_embeddings), up to four times it: positions run

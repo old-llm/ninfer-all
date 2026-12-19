@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 
@@ -117,7 +118,20 @@ constexpr int kAheadThreads = 128;
 // A block for this many multiprocessors. Qwen4-35B-A3B, one request: on an RTX 5090 42 blocks of
 // its 170 multiprocessors were the fastest grid or within 2.3% of it (NVFP4 and UD-IQ4_XS, with and
 // without drafts); on an RTX 4090 32 blocks of 128 gained 12-18% where 64 lost 17-26%.
+// NINFER_READ_AHEAD_GRID_SHARE overrides it for measurement (the default is unchanged).
 constexpr int kAheadGridShare = 4;
+
+int ahead_grid_share() {
+    static const int share = [] {
+        const char* env = std::getenv("NINFER_READ_AHEAD_GRID_SHARE");
+        if (env == nullptr || *env == '\0') { return kAheadGridShare; }
+        char* end        = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end == env || *end != '\0' || value < 1 || value > 64) { return kAheadGridShare; }
+        return int(value);
+    }();
+    return share;
+}
 
 struct AheadSpans {
     const unsigned char* data[kWeightReadAheadSpans];
@@ -266,14 +280,26 @@ void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream, 
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     const DeviceFacts& f = facts(device);
-    const int blocks = std::max(1, (f.multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
+    const int share  = ahead_grid_share();
+    const int blocks = std::max(1, (f.multiprocessors + share - 1) / share);
     read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, n, turn, id & 63u, f.sink);
     CUDA_CHECK(cudaGetLastError());
 }
 
 std::int64_t weight_read_ahead_budget(int device) {
     const std::int64_t l2 = facts(device).l2_bytes;
-    return l2 < kWeightReadAheadMinCache ? 0 : l2;
+    if (l2 < kWeightReadAheadMinCache) { return 0; }
+    // NINFER_READ_AHEAD_MIB caps the launch's bytes (0 disables the read-ahead) for measurement.
+    const char* env = std::getenv("NINFER_READ_AHEAD_MIB");
+    if (env != nullptr && *env != '\0') {
+        char* end        = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && value >= 0) {
+            const std::int64_t capped = std::int64_t(value) << 20;
+            return std::min(l2, capped);
+        }
+    }
+    return l2;
 }
 
 int moe_prefetch_budget(int device, std::size_t expert_bytes) {

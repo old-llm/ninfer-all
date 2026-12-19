@@ -75,7 +75,12 @@ NINFER_KV_ROW_HOST_DEVICE constexpr int scale_bytes(Coding c) {
     return c == Coding::Exact ? 2 : ops::kv_row::scale_bytes(engine_coding(c), 256);
 }
 
-// Where a row's parts begin, the keys' codes at 0, and its bytes.
+// Where a row's parts begin, the keys' codes at 0, and its bytes. The keys, values, key/value
+// scales and index scale form a contiguous prefix `index` bytes long; the 128 index-key codes
+// follow it at `index` (16-byte aligned). Streamed ring and gather rows keep only that prefix
+// (see `Attention::stream_*`): attention reads key/value parts at offsets inside it, while the
+// index keys live in the compact per-position device arrays (index_codes/index_scales). Whole
+// rows (host, all-device cache and wide staging) keep the same prefix plus the index codes.
 struct RowLayout {
     int values, index, key_scales, value_scales, index_scale, bytes;
 };
@@ -84,16 +89,18 @@ NINFER_KV_ROW_HOST_DEVICE constexpr RowLayout row_layout(KvForm f) {
     if (f == KvForm::Bf16) { return {512, 1024, 1280, 1280, 1280, 1280}; }
     RowLayout r{};
     r.values       = code_bytes(key_coding(f));
-    r.index        = r.values + code_bytes(value_coding(f));
-    r.key_scales   = r.index + 128;
+    r.key_scales   = r.values + code_bytes(value_coding(f));
     r.value_scales = r.key_scales + scale_bytes(key_coding(f));
     r.index_scale  = r.value_scales + scale_bytes(value_coding(f));
-    r.bytes        = (r.index_scale + 1 + 15) / 16 * 16;
+    r.index        = (r.index_scale + 1 + 15) / 16 * 16;
+    r.bytes        = r.index + 128;
     return r;
 }
 
 static_assert(row_layout(KvForm::Exact).bytes == 656 &&
-              row_layout(KvForm::Exact).index_scale == 644);
+              row_layout(KvForm::Exact).index == 528 &&
+              row_layout(KvForm::Exact).index_scale == 516 &&
+              row_layout(KvForm::Bf16).index == 1024);
 
 // fn(std::integral_constant<KvForm, f>{}): a kernel's instance for a form known at run time.
 template <typename Fn>

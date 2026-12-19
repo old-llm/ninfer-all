@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -86,7 +87,17 @@ struct ExpertCpuOptions {
     std::size_t input_bytes = 0, product_bytes = 0;
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
-    std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    // Pool worker threads (not counting the service thread); 0: automatic (the allowed physical
+    // cores not reserved for the hot runtime threads; see core/cpu_spin_pool.h).
+    std::uint32_t threads = 0;
+    // --expert-cpu-cores and --expert-service-cpus texts; empty uses NINFER_EXPERT_CPU_CORES /
+    // NINFER_EXPERT_SERVICE_CPUS, then automatic. The service thread and other hot runtime threads
+    // are pinned away from the pool workers by the automatic layout.
+    std::string pool_cores;
+    std::string service_cpus;
+    // The CPU line's prior, in microseconds per megabyte of stored experts, before measurements
+    // refit it (expert_split.h). 100: about 10 GB/s of CPU rows.
+    double cpu_prior_us_per_mb = 100.0;
 };
 
 struct ExpertDeliveryOptions {
@@ -115,6 +126,11 @@ struct ExpertDeliveryOptions {
     // can give slots back to memory that grows (shrink_cache) and take them again (grow_cache).
     // Needs CUDA virtual memory management.
     bool elastic = false;
+    // When shrinking an elastic cache, compact live slots into the kept prefix with device copies
+    // (the original ranked behaviour, default). Mistral 5 can opt out with
+    // NINFER_MISTRAL5_KV_SHRINK_INPLACE=1, evicting in place so no live cache pointer or table
+    // entry moves while growable KV buffers are mapped/unmapped during long decode.
+    bool shrink_move_live = true;
     // Which experts the cache holds once it is full (core/expert_tier.h), a pool per slot size.
     ExpertTierOptions tier{};
     ExpertCpuOptions cpu{};
@@ -128,6 +144,32 @@ struct ExpertDeliveryOptions {
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
+    // Time each served call's copies with copy-engine events (ExpertDeliveryStats::
+    // copy_event_ns, indexed by the phase kind begin() was given).
+    bool phase_timing = false;
+    // Narrow-call router lookahead: after a narrow call's copies, while the layer computes, copy
+    // the experts its layer routed last time (the layer the call sequence is likely to visit
+    // next) into a staging buffer on a stream of its own. A later call that routes one of them
+    // copies it from staging into its slot device-to-device instead of over the host bus. The
+    // staging buffer holds this many experts; 0 disables it. Host experts only.
+    std::uint32_t lookahead_experts = 0;
+    // Adapt the number of experts each prefetch batch copies to how many the target call served
+    // from staging (ExpertLookaheadBudget): off keeps the batch at lookahead_experts.
+    bool lookahead_adaptive = true;
+    // Rank an expert the target layer routed in either of its last two narrow calls (the last
+    // counts four times the previous one); off ranks the last call only.
+    bool lookahead_previous = true;
+    // Leave a routed expert already staged for the GPU out of the CPU share, so the CPU pool
+    // computes another miss instead of work the staged bytes already spare the bus; off keeps
+    // the share computed over every cache miss.
+    bool lookahead_cpu_skip = true;
+    // Serve a staged expert by pointing its table at the staging slot (recognized as a hit by
+    // narrow splits) and promote it to a cache slot on the rounds stream, instead of copying
+    // staging to the slot before the call is prepared. Off keeps the staging D2D on `copies`.
+    bool lookahead_direct = false;
+    // Rank a wide prompt's next-layer bank fill by cumulative prompt routes rather than the
+    // expert tier's counts (NINFER_MISTRAL5_PREFILL_ORDER=0 restores tier ordering).
+    bool prefill_order = true;
 };
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
@@ -141,7 +183,14 @@ struct ExpertDeliveryStats {
     std::uint64_t lent_admissions = 0, lent_evictions = 0;
     // Host-to-device expert bytes (misses and prefetches); device copies from a bank into the cache.
     std::uint64_t read_bytes = 0, copied_bytes = 0, promoted_bytes = 0;
+    // Router-lookahead prefetch (ExpertDeliveryOptions::lookahead_experts): experts copied ahead
+    // into the staging buffer, routed misses served from it, and the host and device bytes copied.
+    std::uint64_t lookahead_experts = 0, lookahead_used = 0, lookahead_bytes = 0,
+                  lookahead_device_bytes = 0;
     double service_seconds = 0;
+    // Copy-engine event time of served calls' copies, by the caller's phase kind (0..3), and the
+    // number of served calls timed. Zero unless ExpertDeliveryOptions::phase_timing.
+    std::array<std::uint64_t, 4> copy_event_ns{};
 };
 // Counters accumulated after `start` (startup warm-up work excluded from request statistics).
 [[nodiscard]] inline ExpertDeliveryStats operator-(ExpertDeliveryStats now,
@@ -163,7 +212,14 @@ struct ExpertDeliveryStats {
     now.read_bytes -= start.read_bytes;
     now.copied_bytes -= start.copied_bytes;
     now.promoted_bytes -= start.promoted_bytes;
+    now.lookahead_experts -= start.lookahead_experts;
+    now.lookahead_used -= start.lookahead_used;
+    now.lookahead_bytes -= start.lookahead_bytes;
+    now.lookahead_device_bytes -= start.lookahead_device_bytes;
     now.service_seconds -= start.service_seconds;
+    for (std::size_t i = 0; i < now.copy_event_ns.size(); ++i) {
+        now.copy_event_ns[i] -= start.copy_event_ns[i];
+    }
     return now;
 }
 // Sum over ranks.
@@ -186,11 +242,20 @@ struct ExpertDeliveryStats {
     a.read_bytes += b.read_bytes;
     a.copied_bytes += b.copied_bytes;
     a.promoted_bytes += b.promoted_bytes;
+    a.lookahead_experts += b.lookahead_experts;
+    a.lookahead_used += b.lookahead_used;
+    a.lookahead_bytes += b.lookahead_bytes;
+    a.lookahead_device_bytes += b.lookahead_device_bytes;
     a.service_seconds += b.service_seconds;
+    for (std::size_t i = 0; i < a.copy_event_ns.size(); ++i) {
+        a.copy_event_ns[i] += b.copy_event_ns[i];
+    }
     return a;
 }
 struct ExpertDeliveryMemory {
     std::uint64_t cache_bytes = 0, bank_bytes = 0, metadata_bytes = 0, pinned_bytes = 0;
+    // Device bytes of the narrow-call lookahead staging buffer (ExpertDeliveryOptions).
+    std::uint64_t lookahead_bytes = 0;
     // lent_slots: the slots the lent banks hold now (ExpertDeliveryOptions::lend_banks).
     std::uint32_t cache_slots = 0, banks = 0, lent_slots = 0;
 };
@@ -259,8 +324,11 @@ public:
     // (device ranges, ExpertCpuOptions::input_bytes in all) reach the CPU's products; a call
     // without them leaves nothing to the CPU (call.products and call.cpu stay null).
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
-                             cudaStream_t stream, std::span<const Input> inputs = {});
-    void await(cudaStream_t stream);
+                             cudaStream_t stream, std::span<const Input> inputs = {},
+                             std::uint32_t phase_kind = 0);
+    // host_sync_ns, when not null, receives the host time spent in the eager wait for the compute
+    // stream before the service handshake (zero while capturing a graph).
+    void await(cudaStream_t stream, std::uint64_t* host_sync_ns = nullptr);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of

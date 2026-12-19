@@ -58,7 +58,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream);
+         cudaStream_t stream, int tile_pairs = 0);
 std::size_t expert_workspace_bytes(int n);
 // The products of a call of fewer than grouped_pairs pairs, but for those whose ID is -1.
 void narrow_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
@@ -71,7 +71,8 @@ void take_rows(const void* rows, B* products, const int* cached, const int* miss
 void combine(const Layer& layer, const B* products, const float* weights, B* result, int n,
              cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, const int* ids, const B* input,
-                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream);
+                     B* intermediate, B* products, void* workspace, int n, cudaStream_t stream,
+                     int tile_pairs = 0);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
@@ -99,6 +100,41 @@ struct Attention {
     int* top;
     KvForm form   = KvForm::Exact; // the cache's rows
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    // Streamed KV (--kv-resident). The layer's index keys of every position stay in a compact
+    // device array (`index_codes`: 128 E4M3 codes a position, and `index_scales`: one exponent
+    // byte, for every layer: store rounds index keys to E4M3 even in the BF16-form MTP layer, so
+    // its index rows fit the coded form without loss), while the rows live in pinned host memory
+    // (`cache`). The resident ring holds the latest `stream_ring_slots` rows of the
+    // layer, `stream_ring_tag` the position each slot holds (-1 empty), and a narrow call gathers
+    // its selected non-resident rows into `stream_gather` ([tokens][index_top]).
+    unsigned char* index_codes  = nullptr;
+    unsigned char* index_scales = nullptr;
+    unsigned char* stream_ring  = nullptr;
+    int* stream_ring_tag        = nullptr;
+    unsigned char* stream_gather = nullptr;
+    unsigned char* stream_stage  = nullptr; // a wide call's whole history on the device
+    int stream_ring_slots        = 0;
+    bool stream_staged           = false;
+    // Ring and gather rows hold only the key/value prefix (row_layout(F).index bytes); false
+    // keeps whole rows (NINFER_MISTRAL5_KV_COMPACT=0 for a one-build A/B).
+    bool stream_compact          = true;
+    // The top-k selection's initial bound sample is strided over the score row (the old path,
+    // NINFER_MISTRAL5_INDEX_SAMPLE=strided for one-build A/B) instead of aligned 32-key windows.
+    bool strided_sample          = false;
+    // The 80-token prompt index kernel walks its key tiles in decreasing order on alternate
+    // score passes so the previous pass's tail stays in L2 (NINFER_MISTRAL5_INDEX_REVERSE=0 for
+    // one-build A/B).
+    bool reverse_tiles           = false;
+    // The top-k selection kernel uses the production 256-thread block
+    // (NINFER_MISTRAL5_INDEX_SELECT_WARPS=8 for one-build A/B) instead of the 512-thread block.
+    bool select_256              = false;
+    // The 80-token prompt kernel and the default eight-warp small decode kernel leave 16-key
+    // `most` maxima for selection (NINFER_MISTRAL5_INDEX_MOST=32 for one-build A/B); false leaves
+    // the 32-key maxima.
+    bool most16                  = true;
+    // Standard deviations above the expected sample rank used for selection's initial bound; 2
+    // (NINFER_MISTRAL5_INDEX_MARGIN=old|3.5 restores the previous 3.5 for one-build A/B).
+    float sample_margin          = 2.0f;
 };
 
 // The MTP cache for token t uses its embedding and the hidden row of t-1.
@@ -113,13 +149,27 @@ void residual_norm(const B* residual, const B* a, const B* b, Weight norm, B* su
 // results of a call of a few tokens (attention_parts).
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream);
+// Rebuilds a streamed layer's resident ring and index array from its host rows [0, positions),
+// as loading a context image needs.
+void stream_rebuild(Attention a, const void* host, int positions, int ring_slots,
+                    cudaStream_t stream);
 
-// The score row of a context -- its keys' scores and the largest of every 32 -- and the rows a
-// workspace for calls of n tokens holds (attention.cu).
+// The score row of a context -- its keys' scores and the largest of every 16 (the 80-token prompt
+// kernel and the default eight-warp small decode kernel; the other scoring kernels write the first
+// half of these slots as every 32) -- and the rows a workspace for calls of n tokens holds
+// (attention.cu).
 inline constexpr int index_keys(int context) { return (context + 63) / 64 * 64; }
-inline constexpr int index_stride(int context) { return index_keys(context) / 32 * 33; }
+inline constexpr int index_stride(int context) { return index_keys(context) / 16 * 17; }
 
+// Rows of index scores one pass computes for `context` positions and `n` tokens: as many as fit the
+// score buffer target (32 is the minimum; at 1M positions 48 rows fit the 264 MiB target, and the
+// minimum keeps the exact product within it if a context ever grows past 1M).
 int index_rows(int context, int n);
+// The pre-1M change's fixed minimum of 128 rows: the bisect control for NINFER_MISTRAL5_INDEX_ROWS=legacy.
+int index_rows_legacy(int context, int n);
+// Device bytes `scores` needs for calls of at most `n` tokens at `context` positions: at least the
+// target when n is large enough, capped by n rows of the widest stride.
+std::size_t index_scores_bytes(int context, int n);
 void select_positions(Attention a, const void* cache, const int* position, int limit, int rows, int n,
                       cudaStream_t stream);
 // The attention on tensor cores; false on a card without those instructions. A call of a few tokens
@@ -144,9 +194,34 @@ struct Projection {
 inline constexpr int projection_parts = 6, projection_tokens = 8;
 void project(const Projection* list, int count, const B* x, int cols, int n, cudaStream_t stream);
 
+// Decode kernel variants (projection.cu, experts.cu) for bit-exactness tests and A/B measurement.
+// project: 0 base (four rows a warp), 1 read-only loads (__ldg), 2 two rows a warp with __ldg,
+// 3 one row a warp with __ldg, 4 one row a warp with __ldg and the input vector loaded in add()
+// instead of double-buffered (56/58 registers for n=1/3-4 vs 125/185, 32 warps/SM vs 16/8).
+// narrow_experts: 0 base, 1 __ldg loads, 2 16-block read-ahead
+// where the K blocks divide by 16, 3 eight threads a row (same sum tree through shuffles),
+// 4 eight threads a row for the down product only, 5 as 3 with 16-block read-ahead where K
+// divides. A negative variant selects the default: the environment value NINFER_MISTRAL5_PROJECT
+// or NINFER_MISTRAL5_NARROW when one is set, else the tuned defaults (project 4, narrow 4).
+inline constexpr int project_variants = 5, narrow_variants = 6;
+void set_project_variant(int variant);
+int project_variant();
+void set_narrow_variant(int variant);
+int narrow_variant();
+// Narrow pair grouping (NINFER_MISTRAL5_NARROW_GROUP=1, default off; applies to default variant 4):
+// 0 off, 1 on, -1 restore env/default. Each expert's pairs reuse its weights two at a time.
+void set_narrow_group(int enabled);
+int narrow_group();
+// INT8 wide-decode values a thread: 32 (default), 16, or 8 (legacy); -1 restores env/default.
+void set_q8_decode_values(int values);
+
 // The bytes of `rows` rows of a matrix, and the BF16 words of rows [first, first + rows) of a coded
-// one, for the products of a wide call.
+// or INT8 one, for the products of a wide call.
 inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, int cols) {
+    if (m.q8) {
+        const std::int64_t codes = rows * std::int64_t(cols);
+        return (codes + 255) / 256 * 256 + rows * (cols / 128) * 2;
+    }
     return m.coded ? rows * (cols / 256) * 400 : rows * cols * std::int64_t(sizeof(B));
 }
 

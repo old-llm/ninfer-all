@@ -1,7 +1,10 @@
 #pragma once
 
+#include <vector>
+
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/model.h"
+#include "ninfer/observability/resources.h"
 #include "models/expert_profile.h"
 #include "models/score_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -13,13 +16,20 @@ struct Options {
     bool checkpoints{}, cuda_graphs{};
     // The target layers' rows (kv_rows.h); the MTP layer's are BF16.
     KvForm kv_form = KvForm::Exact;
+    // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
+    // all of them. Fewer than max_context streams those layers: their rows live in pinned host
+    // memory, the index keys of every position in a compact device array, and the device keeps
+    // the latest N rows in a ring (and a wide prompt call's staging copy).
+    std::uint32_t kv_resident = 0;
     std::uint32_t image_cells{};
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> profile;
     // The share of a narrow call's missing experts copied to the GPU while CPU threads compute the
     // rest (cpu_experts.h). Unset: each call splits its misses by measured CPU and bus speeds.
     std::optional<float> expert_dma_share;
-    std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
+    std::uint32_t expert_cpu_threads{}; // worker threads; 0: automatic from the layout
+    std::string expert_cpu_cores;       // --expert-cpu-cores text; empty: env/automatic
+    std::string expert_service_cpus;    // --expert-service-cpus text; empty: env/auto
     ExpertDiskReads disk{};
 };
 
@@ -49,6 +59,8 @@ public:
     cudaStream_t head_stream() const;
     void check_experts() const;
     ExpertDeliveryStats expert_stats() const;
+    // Call-phase timing when NINFER_PHASE_TIMING is set; zero otherwise.
+    PhaseTimingStats phase_stats();
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description
 

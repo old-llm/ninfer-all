@@ -38,7 +38,9 @@ public:
     // For a kernel that publishes the request itself (handshake::publish, cuda_host_handshake.cuh).
     [[nodiscard]] handshake::DeviceMailbox device() const noexcept;
     void resume();
-    void wait_prepared(cudaStream_t stream);
+    // sync_ns, when not null, receives the host time spent waiting for the compute stream before
+    // the handshake; zero while capturing a graph.
+    void wait_prepared(cudaStream_t stream, std::uint64_t* sync_ns = nullptr);
     void wait_completed(cudaStream_t stream);
     void retire(cudaStream_t stream);
 

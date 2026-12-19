@@ -193,7 +193,18 @@ context of 1,048,576 positions, the smaller rows leave the expert cache 6.26 GiB
 the experts on the PRO 6000's GPU, `bf16` decodes 0.4–0.7% faster (193.3 against 192.0 tok/s at
 4,096 tokens, 185.0 against 184.2 at 64,000). The selection skips every 32 keys whose
 largest score is below its bound. The checkpoint specifies up to
-1,048,576 positions. Each sequence reserves its configured capacity at startup.
+1,048,576 positions. Each sequence reserves its configured capacity at startup. With
+`--kv-resident N` below `--max-context` (the default 65,536 with host or disk experts), each
+sparse-attention layer keeps the latest N positions' rows in a device ring and the rows of every
+position in pinned host memory, while the index keys of every position stay in a compact device
+array so the indexer still scores every causal key; a narrow call gathers only its selected
+non-resident rows into a device buffer beside the expert copies, and a wide prompt chunk reads a
+staged copy of the layer's history. The attention reads the same row bytes either way, so a
+streamed and a resident sequence give the same logits and tokens. At a context of 1,048,576 the
+streamed device KV is about 2.3 GiB at 65,536 resident positions (2.1 GiB at 32,768) against
+6.4 GiB resident, and the rest goes to the expert cache. A wide prompt chunk stores its new rows
+directly into the device staging copy and refreshes the host copy with one bulk D2H transfer
+afterwards; narrow calls gather their non-resident selected rows a warp a row.
 
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
 result. With the experts on the GPU, a call of up to eight tokens runs the two at the same time, on

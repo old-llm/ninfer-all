@@ -30,8 +30,18 @@ inline constexpr const char* kHybridExpertHelp =
     "                                and DeepSeek-V4.1 calls of more than 8 tokens, and\n"
     "                                Qwen3.5/3.6 calls routed to half the experts or more,\n"
     "                                always use the GPU\n"
-    "  --expert-cpu-threads N        CPU workers, 1..256 (default follows usable cores\n"
-    "                                and quota). Windows caps this at allowed cores\n"
+    "  --expert-cpu-threads N        CPU worker threads, 1..256 (default: allowed physical\n"
+    "                                cores not reserved for the hot runtime threads)\n"
+    "  --expert-cpu-cores LIST       Mistral 5 Nano host experts: pin one CPU worker per\n"
+    "                                physical core to these logical CPUs, e.g. 1,2,6-20\n"
+    "                                (default: allowed physical cores, or\n"
+    "                                NINFER_EXPERT_CPU_CORES when set)\n"
+    "  --expert-service-cpus LIST    Mistral 5 Nano host experts: auto|off|LIST pins the\n"
+    "                                host expert service, GPU handshake and other hot runtime\n"
+    "                                threads to these CPUs (or none with off),\n"
+    "                                away from pool workers; auto (default) reserves up to two\n"
+    "                                physical cores the pool does not use (also\n"
+    "                                NINFER_EXPERT_SERVICE_CPUS)\n"
     "  --expert-profile FILE         fill the expert cache from recorded counts (default:\n"
     "                                embedded v4 counts, then the family profile if available)\n"
     "  --expert-profile-out FILE     record expert counts for this artifact after requests\n"
@@ -101,6 +111,19 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
             throw std::invalid_argument("--expert-cpu-threads takes an integer in 1..256");
         }
         out.cpu_threads = threads;
+    } else if (option == "--expert-cpu-cores") {
+        const std::string text(value());
+        if (text.empty()) {
+            throw std::invalid_argument("--expert-cpu-cores takes a CPU list such as 0-7,16");
+        }
+        out.cpu_cores = text;
+    } else if (option == "--expert-service-cpus") {
+        const std::string text(value());
+        if (text.empty()) {
+            throw std::invalid_argument(
+                "--expert-service-cpus takes auto, off or a CPU list such as 21,22");
+        }
+        out.service_cpus = text;
     } else if (option == "--expert-tail-skip") {
         const std::string text(value());
         std::uint32_t rank      = 0;

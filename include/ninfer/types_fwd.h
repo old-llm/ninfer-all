@@ -150,6 +150,7 @@ struct MemorySummary;
 struct RuntimeHostWorkStats;
 struct NgramTableStats;
 struct ExpertResidencyStats;
+struct PhaseTimingStats;
 
 // ninfer/observability/snapshot.h
 enum class ModelResidency : std::uint8_t;

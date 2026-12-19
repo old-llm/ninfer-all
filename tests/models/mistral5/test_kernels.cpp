@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -237,6 +238,257 @@ struct Coded {
     }
 };
 
+// The RMS of the errors over the RMS of the reference.
+struct RowError {
+    double num = 0, den = 0;
+    void add(double got, double want) {
+        num += (got - want) * (got - want);
+        den += want * want;
+    }
+    [[nodiscard]] double rel() const { return den > 0 ? std::sqrt(num / den) : std::sqrt(num); }
+};
+
+// A matrix's INT8 form on the device: symmetric codes in [-127, 127] with one FP16 scale per
+// 128 columns, in the row_split_k128_v1 payload (QType::Q8_G128_FP16), encoded from its BF16
+// words by the canonical absmax rule (tools/convert/quantization/groupwise.py).
+struct Q8 {
+    std::vector<unsigned char> bytes;
+    std::vector<float> weights; // the exact represented values, float(code) * scale
+    std::unique_ptr<DeviceBuffer> device;
+    int rows = 0, cols = 0;
+
+    Q8(Array<B>& m, int r, int c) : rows(r), cols(c) {
+        if (cols % 128) { throw std::runtime_error("Q8 test columns are not groups of 128"); }
+        weights.resize(std::size_t(rows) * cols);
+        const int groups = cols / 128;
+        const std::size_t code_bytes = std::size_t(rows) * cols;
+        const std::size_t scale_offset = (code_bytes + 255) / 256 * 256;
+        bytes.assign(scale_offset + std::size_t(rows) * groups * 2, 0);
+        for (int row = 0; row < rows; ++row) {
+            for (int g = 0; g < groups; ++g) {
+                float amax = 0.f;
+                for (int i = 0; i < 128; ++i) {
+                    amax = std::max(amax, std::abs(float(m[row * cols + g * 128 + i])));
+                }
+                __half h = __float2half_rn(amax / 127.f);
+                if (amax > 0 && __half2float(h) == 0) {
+                    const std::uint16_t bits = 1; // binary16's smallest positive subnormal
+                    std::memcpy(&h, &bits, 2);
+                }
+                const float scale = __half2float(h);
+                if (amax > 0 && !(scale > 0 && std::isfinite(scale))) {
+                    throw std::runtime_error("Q8 test scale is not finite and positive");
+                }
+                std::uint16_t hbits;
+                std::memcpy(&hbits, &h, 2);
+                bytes[scale_offset + (std::size_t(row) * groups + g) * 2] = hbits & 0xff;
+                bytes[scale_offset + (std::size_t(row) * groups + g) * 2 + 1] = hbits >> 8;
+                const float inv = scale > 0 ? 1.f / scale : 0.f;
+                for (int i = 0; i < 128; ++i) {
+                    const int at = row * cols + g * 128 + i;
+                    int q = amax > 0 ? int(std::nearbyint(float(m[at]) * inv)) : 0;
+                    q = std::max(-127, std::min(127, q));
+                    bytes[std::size_t(at)] =
+                        static_cast<unsigned char>(static_cast<std::int8_t>(q));
+                    weights[at] = float(q) * scale;
+                }
+            }
+        }
+        if (!rows) { return; }
+        device = std::make_unique<DeviceBuffer>(bytes.size());
+        device->copy_from_host(bytes.data(), bytes.size());
+    }
+};
+
+Matrix q8_matrix(const Q8& q) {
+    return Matrix{q.device->p, false, true, std::int64_t(q.rows) * q.cols};
+}
+
+B q8_word(float value) { return __float2bfloat16_rn(value); }
+
+// The BF16 dequantization of INT8 rows, whole and in two row bands, equals float(code) * scale.
+void decoded_q8(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
+    m.random(.2f);
+    // One all-zero group: its scale is +0 and its codes zero.
+    for (int i = 0; i < 128 && rows > 1; ++i) { m.host[cols + 128 + i] = B(0.f); }
+    m.upload();
+    const Q8 q(m, rows, cols);
+    const Matrix matrix = q8_matrix(q);
+    const int first = rows / 3;
+    for (const int values : {32, 16, 8}) {
+        k::set_q8_decode_values(values);
+        k::decode(matrix, 0, first, cols, out.p(), nullptr);
+        k::decode(matrix, first, rows - first, cols, out.p() + std::size_t(first) * cols,
+                  nullptr);
+        out.load();
+        for (std::size_t i = 0; i < q.weights.size(); ++i) {
+            const B want = q8_word(q.weights[i]);
+            expect(std::memcmp(&out.host[i], &want, sizeof(B)) == 0,
+                   "decoded INT8 rows differ from float(code) * scale in BF16");
+        }
+    }
+    k::set_q8_decode_values(-1);
+}
+
+// A few tokens' projections over INT8 and plain BF16 matrices in one launch, as the executor's
+// linear() lists them (rows of several heights, one FP32 output).
+void projections_q8(int n, int cols) {
+    const int rows[] = {40, 4, 512, 33};
+    Array<B> x(std::size_t(n) * cols);
+    x.random();
+    std::vector<std::unique_ptr<Array<B>>> weights, outs;
+    std::vector<std::unique_ptr<Q8>> q8s;
+    Array<float> wide(std::size_t(n) * rows[2]);
+    std::vector<k::Projection> list;
+    std::vector<const std::vector<float>*> dequant;
+    for (int r : rows) {
+        weights.push_back(std::make_unique<Array<B>>(std::size_t(r) * cols));
+        outs.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
+        weights.back()->random(.1f);
+        const bool fp32 = list.size() == 2;
+        Matrix matrix{weights.back()->p()};
+        if (list.size() % 2 == 0) {
+            q8s.push_back(std::make_unique<Q8>(*weights.back(), r, cols));
+            matrix = q8_matrix(*q8s.back());
+            dequant.push_back(&q8s.back()->weights);
+        } else {
+            dequant.push_back(nullptr);
+        }
+        list.push_back({matrix, fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
+    }
+    k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    wide.load();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        outs[i]->load();
+        const auto* dq = dequant[i];
+        for (int t = 0; t < n; ++t) {
+            for (int r = 0; r < rows[i]; ++r) {
+                double z = 0;
+                for (int c = 0; c < cols; ++c) {
+                    const double w = dq ? double((*dq)[r * cols + c])
+                                        : double((*weights[i])[r * cols + c]);
+                    z += w * double(x[t * cols + c]);
+                }
+                const int at = t * rows[i] + r;
+                close(list[i].fp32 ? double(wide[at]) : double((*outs[i])[at]), z, 1e-5,
+                      "INT8 projection", list[i].fp32 ? 1e-5 : .005);
+            }
+        }
+    }
+}
+
+// Every projection variant on INT8 matrices (mixed with a plain BF16 part): the same codes,
+// scales, rows-per-warp and load path give bit-identical outputs at every token count and width.
+void projection_q8_variants(int n, int cols) {
+    const int rows[] = {40, 4, 512, 33};
+    const int count  = int(sizeof(rows) / sizeof(rows[0]));
+    Array<B> x(std::size_t(n) * cols);
+    x.random();
+    std::vector<std::unique_ptr<Array<B>>> weights;
+    std::vector<std::unique_ptr<Q8>> q8s;
+    std::vector<DeviceBuffer> outs;
+    for (int i = 0; i < count; ++i) {
+        weights.push_back(std::make_unique<Array<B>>(std::size_t(rows[i]) * cols));
+        weights.back()->random(.1f);
+        q8s.push_back(std::make_unique<Q8>(*weights.back(), rows[i], cols));
+        const bool fp32 = i == 2;
+        outs.emplace_back(std::size_t(n) * rows[i] * (fp32 ? sizeof(float) : sizeof(B)));
+    }
+    const auto run = [&](int variant) {
+        k::set_project_variant(variant);
+        std::vector<k::Projection> list;
+        for (int i = 0; i < count; ++i) {
+            // Part 3 stays plain BF16, exercising a mixed INT8/BF16 launch.
+            const Matrix matrix = i == 3 ? Matrix{weights[3]->p(), false, false, 0}
+                                         : q8_matrix(*q8s[std::size_t(i)]);
+            list.push_back({matrix, outs[std::size_t(i)].p, rows[i], i == 2});
+        }
+        k::project(list.data(), count, x.p(), cols, n, nullptr);
+        std::vector<std::vector<std::uint8_t>> out;
+        for (DeviceBuffer& o : outs) {
+            std::vector<std::uint8_t> bytes(o.bytes);
+            o.copy_to_host(bytes.data(), bytes.size());
+            out.push_back(std::move(bytes));
+        }
+        return out;
+    };
+    const auto reference = run(0);
+    for (int v = 1; v < k::project_variants; ++v) {
+        const auto got = run(v);
+        for (int i = 0; i < count; ++i) {
+            expect(got[std::size_t(i)] == reference[std::size_t(i)],
+                   "INT8 projection variant " + std::to_string(v) + " output differs at part " +
+                       std::to_string(i) + ", n " + std::to_string(n) + ", cols " +
+                       std::to_string(cols));
+        }
+    }
+    k::set_project_variant(-1);
+}
+
+// INT8 quantization noise and projection error against the BF16 reference weights.
+void q8_quality(int rows, int cols) {
+    Array<B> w(std::size_t(rows) * cols), x(2 * cols), out(2 * rows);
+    w.random(.1f);
+    x.random();
+    const Q8 q(w, rows, cols);
+    RowError dequant;
+    for (std::size_t i = 0; i < w.host.size(); ++i) {
+        dequant.add(q.weights[i], double(float(w.host[i])));
+    }
+    expect(dequant.rel() < 0.01, "INT8 dequantization relative RMS exceeded 1%");
+    const Matrix matrix = q8_matrix(q);
+    const k::Projection one{matrix, out.p(), rows, false};
+    k::project(&one, 1, x.p(), cols, 2, nullptr);
+    out.load();
+    RowError product;
+    for (int t = 0; t < 2; ++t) {
+        for (int r = 0; r < rows; ++r) {
+            double want = 0;
+            for (int c = 0; c < cols; ++c) {
+                want += double(float(w[r * cols + c])) * double(float(x[t * cols + c]));
+            }
+            product.add(double(float(out[t * rows + r])), rounded(want));
+        }
+    }
+    expect(product.rel() < 0.02, "INT8 projection relative RMS exceeded 2% of the BF16 reference");
+}
+
+// The wide path: INT8 rows decoded to BF16 tiles, then the existing cuBLAS product.
+void q8_wide(int rows, int cols, int n) {
+    Array<B> w(std::size_t(rows) * cols), decoded(std::size_t(rows) * cols),
+        x(std::size_t(n) * cols), y(std::size_t(n) * rows);
+    w.random(.1f);
+    x.random();
+    const Q8 q(w, rows, cols);
+    const Matrix matrix = q8_matrix(q);
+    k::decode(matrix, 0, rows, cols, decoded.p(), nullptr);
+    decoded.load();
+    for (std::size_t i = 0; i < q.weights.size(); ++i) {
+        const B want = q8_word(q.weights[i]);
+        expect(std::memcmp(&decoded.host[i], &want, sizeof(B)) == 0,
+               "INT8 wide decode differs from float(code) * scale in BF16");
+    }
+    DeviceBuffer space(k::product_space * sizeof(float));
+    cublasHandle_t blas = nullptr;
+    expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
+    k::linear_fp32(decoded.p(), x.p(), y.p(), rows, rows, cols, n, false,
+                   static_cast<float*>(space.p), blas, nullptr);
+    cublasDestroy(blas);
+    y.load();
+    for (int t = 0; t < n; ++t) {
+        for (int r = 0; r < rows; ++r) {
+            double sum = 0, size = 0;
+            for (int i = 0; i < cols; ++i) {
+                const double v = double(float(decoded[r * cols + i])) * double(float(x[t * cols + i]));
+                sum += v;
+                size += std::abs(v);
+            }
+            close(double(y[t * rows + r]), rounded(sum), 1e-6 * size, "INT8 wide product", .008);
+        }
+    }
+}
+
 // Rows of a coded matrix as the words a wide call's products read.
 void decoded(int rows, int cols) {
     Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
@@ -249,6 +501,339 @@ void decoded(int rows, int cols) {
     out.load();
     expect(std::memcmp(out.host.data(), m.host.data(), m.device.bytes) == 0,
            "decoded 12-bit rows differ from the BF16 words");
+}
+
+
+float fp8_power(const float* x);
+unsigned char e4m3(double z);
+
+// The compact coded index row (128 E4M3 codes and the exponent byte) of a BF16-form cache row's
+// 128 index keys, which store rounded to E4M3: the scale is the widest stored value's, as
+// stream_import_kernel's encode_index_row computes it.
+void encode_bf16_index(const unsigned char* row, int index_offset, unsigned char* codes,
+                       unsigned char* scale) {
+    float values[128];
+    for (int i = 0; i < 128; ++i) {
+        std::uint16_t bits;
+        std::memcpy(&bits, row + index_offset + 2 * i, 2);
+        const std::uint32_t f = std::uint32_t(bits) << 16;
+        std::memcpy(&values[i], &f, 4);
+    }
+    const float s = fp8_power(values);
+    std::uint32_t sbits;
+    std::memcpy(&sbits, &s, 4);
+    *scale = static_cast<unsigned char>(sbits >> 23);
+    for (int i = 0; i < 128; ++i) {
+        codes[i] = e4m3(s != 0.f ? double(values[i]) / double(s) : double(values[i]));
+    }
+}
+
+// A streamed layer (kernels.h Attention stream_*) against the same rows kept whole on the device:
+// the index array holds every position's index keys, the ring (tagged by the position each slot
+// holds) or the wide call's staging copy holds the rows, and a narrow call gathers its selected
+// non-resident rows. The selection and the attention output must be bit-identical to the
+// all-device call, and store must write the same row bytes.
+void streamed_attention(KvForm form, bool round_kv, int base, int n, bool staged, bool ring_live,
+                        int pass_rows = 0) {
+    const RowLayout layout = row_layout(form);
+    const int end = base + n, row = layout.bytes, stored_row = layout.index;
+    const int index_row = 128;
+    const int ring_slots = 64;
+    const int rows = pass_rows > 0 ? pass_rows : (n < 16 ? n : 32);
+    const int stride = k::index_stride(end);
+    Array<int> pos(1), top_ref(n * index_top), top_stream(n * index_top);
+    Array<unsigned> scores(std::size_t(rows) * stride), scores_stream(std::size_t(rows) * stride);
+    Array<float> parts(std::size_t(n) * k::attention_parts),
+        parts_stream(std::size_t(n) * k::attention_parts);
+    Array<unsigned char> cache(std::size_t(end) * row);
+    Array<B> q(n * 4096), iq(n * 512), iw(n * 4), y_ref(n * 4096), y_stream(n * 4096),
+        keys(std::size_t(end) * 256), v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
+    q.random(.25f);
+    iq.random();
+    iw.random();
+    keys.random();
+    v.random();
+    ik.random();
+    keys.upload();
+    v.upload();
+    ik.upload();
+    pos[0] = base;
+    pos.upload();
+    // Fill the rows before the call: draft_cache stores rows 0..end-2 from the same projections,
+    // and the call's own store rewrites base..end-1.
+    Array<int> first(1);
+    first[0] = 1;
+    first.upload();
+    k::Attention early{};
+    early.k      = keys.p();
+    early.v      = v.p();
+    early.idx_k  = ik.p();
+    early.form   = form;
+    early.round_kv = round_kv;
+    k::draft_cache(early, cache.p(), first.p(), end - 1, nullptr);
+    k::Attention a_ref{q.p(),
+                       keys.p() + std::size_t(base) * 256,
+                       v.p() + std::size_t(base) * 256,
+                       iq.p(),
+                       ik.p() + std::size_t(base) * 128,
+                       iw.p(),
+                       y_ref.p(),
+                       scores.p(),
+                       top_ref.p()};
+    a_ref.form     = form;
+    a_ref.round_kv = round_kv;
+    k::attend(a_ref, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    cache.load();
+    top_ref.load();
+    y_ref.load();
+    const std::vector<unsigned char> snapshot = cache.host;
+    const std::vector<int> top_ref_host       = top_ref.host;
+    const std::vector<B> y_ref_host           = y_ref.host;
+
+    // The streamed layer's host copy, compact index keys of every position, and ring/stage.
+    Array<unsigned char> host_cache(std::size_t(end) * row),
+        index_codes(std::size_t(end) * index_row), index_scales(end),
+        ring(std::size_t(ring_slots) * stored_row),
+        gather(staged ? 1 : std::size_t(n) * index_top * stored_row);
+    Array<int> ring_tag(ring_slots);
+    host_cache.host = snapshot;
+    host_cache.upload();
+    ring_tag.host.assign(ring_slots, -1);
+    if (ring_live && !staged) {
+        for (int p = std::max(0, base - ring_slots); p < base; ++p) {
+            const int slot = p % ring_slots;
+            std::memcpy(&ring.host[std::size_t(slot) * stored_row],
+                        &snapshot[std::size_t(p) * row], stored_row);
+            ring_tag.host[slot] = p;
+        }
+    }
+    ring.upload();
+    ring_tag.upload();
+    for (int p = 0; p < end; ++p) {
+        const unsigned char* r = &snapshot[std::size_t(p) * row];
+        if (form == KvForm::Bf16) {
+            encode_bf16_index(r, layout.index, &index_codes.host[std::size_t(p) * index_row],
+                              &index_scales.host[p]);
+        } else {
+            std::memcpy(&index_codes.host[std::size_t(p) * index_row], r + layout.index,
+                        index_row);
+            index_scales.host[p] = r[layout.index_scale];
+        }
+    }
+    index_codes.upload();
+    index_scales.upload();
+    Array<unsigned char> stage(staged ? std::size_t(end) * row : 1);
+    if (staged) {
+        stage.host = snapshot;
+        stage.upload();
+    }
+    k::Attention a_s{q.p(),
+                     keys.p() + std::size_t(base) * 256,
+                     v.p() + std::size_t(base) * 256,
+                     iq.p(),
+                     ik.p() + std::size_t(base) * 128,
+                     iw.p(),
+                     y_stream.p(),
+                     scores_stream.p(),
+                     top_stream.p()};
+    a_s.form           = form;
+    a_s.round_kv       = round_kv;
+    a_s.index_codes    = index_codes.p();
+    a_s.index_scales   = index_scales.p();
+    a_s.stream_ring    = ring.p();
+    a_s.stream_ring_tag = ring_tag.p();
+    a_s.stream_ring_slots = ring_slots;
+    a_s.stream_gather  = gather.p();
+    if (staged) {
+        a_s.stream_stage  = stage.p();
+        a_s.stream_staged = true;
+    }
+    k::attend(a_s, host_cache.p(), pos.p(), end, rows, parts_stream.p(), n, nullptr);
+    host_cache.load();
+    top_stream.load();
+    y_stream.load();
+    expect(top_stream.host == top_ref_host, "streamed DSA top differs");
+    expect(std::memcmp(y_stream.host.data(), y_ref_host.data(),
+                       y_ref_host.size() * sizeof(B)) == 0,
+           "streamed attention output differs");
+    expect(host_cache.host == snapshot, "streamed store changed the host rows");
+}
+
+// Every index-scoring kernel path (the eight-warp small kernel, the four-warp small kernel, the
+// eight-warp sixteen-token kernel and the legacy four-warp kernel selected by the toggles) must
+// produce bit-identical scores, 32-key maxima, top-2048 selections and attention outputs for the
+// same encoded rows, at decode, verification and prompt group widths.
+void index_kernel_variants() {
+    // Every index-scoring kernel shape (small8/small4/8-warp/32/48/80-token, legacy and the
+    // production four-warp reference) in each cache mode: coded all-device cache (Exact), BF16
+    // all-device cache (the MTP form, with and without rounded keys/values), and the streamed
+    // compact coded index array for both forms. Arms must produce bit-identical score rows
+    // (every key's score; the 80-token kernel writes 16-key `most` maxima where the others write
+    // 32-key ones), top-2048 selections and attention outputs to the production four-warp kernel
+    // in the same mode. The streamed 80-token kernel with n=160 runs two m=80 passes (the second
+    // with reversed key-tile order).
+    struct Config {
+        KvForm form;
+        bool round_kv, streamed;
+        const char* name;
+    };
+    const Config configs[] = {{KvForm::Exact, true, false, "exact-cache"},
+                              {KvForm::Exact, true, true, "exact-streamed"},
+                              {KvForm::Bf16, false, false, "bf16-cache"},
+                              {KvForm::Bf16, false, true, "bf16-streamed"},
+                              {KvForm::Bf16, true, false, "bf16-rounded-cache"},
+                              {KvForm::Bf16, true, true, "bf16-rounded-streamed"}};
+    const int base = index_top + 500;
+    for (const Config& cfg : configs) {
+        const RowLayout layout = row_layout(cfg.form);
+        const int row          = layout.bytes;
+        for (int n : {1, 2, 3, 4, 5, 8, 9, 17, 24, 34, 48, 64, 80, 160}) {
+            const int end = base + n;
+            const int rows = n < 16 ? n : n >= 80 ? 80 : 64;
+            const int stride = k::index_stride(end);
+            Array<int> first(1), pos(1);
+            first[0] = 1;
+            pos[0]   = base;
+            first.upload();
+            pos.upload();
+            Array<unsigned char> cache(std::size_t(end) * row);
+            Array<unsigned char> index_codes(cfg.streamed ? std::size_t(end) * 128 : 1);
+            Array<unsigned char> index_scales(cfg.streamed ? end : 1);
+            Array<B> q(n * 4096), iq(n * 512), iw(n * 4), keys(std::size_t(end) * 256),
+                v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
+            q.random(.25f);
+            iq.random();
+            iw.random();
+            keys.random();
+            v.random();
+            ik.random();
+            keys.upload();
+            v.upload();
+            ik.upload();
+            k::Attention early{};
+            early.k        = keys.p();
+            early.v        = v.p();
+            early.idx_k    = ik.p();
+            early.form     = cfg.form;
+            early.round_kv = cfg.round_kv;
+            if (cfg.streamed) {
+                early.index_codes  = index_codes.p();
+                early.index_scales = index_scales.p();
+            }
+            k::draft_cache(early, cache.p(), first.p(), end - 1, nullptr);
+            struct Out {
+                std::vector<unsigned> scores;
+                std::vector<int> top;
+                std::vector<B> y;
+            };
+            const auto run = [&](const char* small, const char* warps, bool streamed,
+                                 const char* most) {
+                if (small != nullptr) { setenv("NINFER_MISTRAL5_INDEX_SMALL", small, 1); }
+                else { unsetenv("NINFER_MISTRAL5_INDEX_SMALL"); }
+                if (warps != nullptr) { setenv("NINFER_MISTRAL5_INDEX_WARPS", warps, 1); }
+                else { unsetenv("NINFER_MISTRAL5_INDEX_WARPS"); }
+                if (most != nullptr) { setenv("NINFER_MISTRAL5_INDEX_MOST", most, 1); }
+                else { unsetenv("NINFER_MISTRAL5_INDEX_MOST"); }
+                Array<unsigned> scores(std::size_t(rows) * stride);
+                Array<float> parts(std::size_t(n) * k::attention_parts);
+                Array<int> top(n * index_top);
+                Array<B> y(n * 4096);
+                std::fill(scores.host.begin(), scores.host.end(), 0xA5A5A5A5u);
+                scores.upload();
+                k::Attention a{q.p(),
+                               keys.p() + std::size_t(base) * 256,
+                               v.p() + std::size_t(base) * 256,
+                               iq.p(),
+                               ik.p() + std::size_t(base) * 128,
+                               iw.p(),
+                               y.p(),
+                               scores.p(),
+                               top.p()};
+                a.form     = cfg.form;
+                a.round_kv = cfg.round_kv;
+                if (streamed) {
+                    a.index_codes  = index_codes.p();
+                    a.index_scales = index_scales.p();
+                }
+                k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+                scores.load();
+                top.load();
+                y.load();
+                return Out{std::move(scores.host), std::move(top.host), std::move(y.host)};
+            };
+            const Out ref =
+                run("0", "4", cfg.streamed, nullptr); // production four-warp kernel, same cache mode
+            const std::pair<const char*, const char*> arms[] = {{nullptr, nullptr},
+                                                                 {nullptr, "48"},
+                                                                 {nullptr, "32"},
+                                                                 {nullptr, "8"},
+                                                                 {"4", nullptr},
+                                                                 {"0", nullptr},
+                                                                 {nullptr, "4"}};
+            const int key_count = k::index_keys(end);
+            const auto scores_equal = [&](const std::vector<unsigned>& x,
+                                          const std::vector<unsigned>& y) {
+                for (int r = 0; r < rows; ++r) {
+                    if (std::memcmp(&x[std::size_t(r) * stride], &y[std::size_t(r) * stride],
+                                    std::size_t(key_count) * sizeof(unsigned)) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            // The `most` maxima a kernel writes must be the exact largest score of their key group
+            // (`wide16`: every 16 keys in four slots per 64-key tile; else every 32 in two slots).
+            // In the final pass's single token block all its rows have the same end (base + n), and
+            // every key score in [0, key_count) is written (padded keys in the last tile included).
+            const auto check_most = [&](const Out& o, bool wide16, const char* what) {
+                const int tiles = key_count / 64;
+                const int first = ((n - 1) / rows) * rows, active = n - first;
+                for (int r = 0; r < active; ++r) {
+                    const unsigned* row = o.scores.data() + std::size_t(r) * stride;
+                    if (wide16) {
+                        for (int g = 0; g < tiles * 4; ++g) {
+                            unsigned want = 0;
+                            for (int i = 0; i < 16; ++i) { want = std::max(want, row[16 * g + i]); }
+                            expect(row[key_count + g] == want,
+                                   std::string("16-key most differs for ") + what + " " + cfg.name +
+                                       " at n " + std::to_string(n));
+                        }
+                    } else {
+                        for (int g = 0; g < tiles * 2; ++g) {
+                            unsigned want = 0;
+                            for (int i = 0; i < 32; ++i) { want = std::max(want, row[32 * g + i]); }
+                            expect(row[key_count + g] == want,
+                                   std::string("32-key most differs for ") + what + " " + cfg.name +
+                                       " at n " + std::to_string(n));
+                        }
+                    }
+                }
+            };
+            const bool default16 = n <= 4 || n == 34 || n == 48 || n == 64 || n == 80 || n == 160;
+            for (const auto& [small, warps] : arms) {
+                const Out got = run(small, warps, cfg.streamed, nullptr);
+                // The 80/48-token and small8 kernels write 16-key `most` maxima, the other arms
+                // 32-key ones, in the same widened row; the scores and selected tops must match.
+                expect(scores_equal(got.scores, ref.scores) && got.top == ref.top &&
+                           std::memcmp(got.y.data(), ref.y.data(), ref.y.size() * sizeof(B)) == 0,
+                       std::string("index kernel path differs for ") + cfg.name + " at n " +
+                           std::to_string(n));
+                if (small == nullptr && warps == nullptr) {
+                    check_most(got, default16, "default");
+                }
+            }
+            const Out old_most = run(nullptr, nullptr, cfg.streamed, "32");
+            expect(scores_equal(old_most.scores, ref.scores) && old_most.top == ref.top &&
+                       std::memcmp(old_most.y.data(), ref.y.data(), old_most.y.size() * sizeof(B)) ==
+                           0,
+                   std::string("80-token kernel 32-key maxima path differs for ") + cfg.name +
+                       " at n " + std::to_string(n));
+            check_most(old_most, false, "MOST=32");
+            unsetenv("NINFER_MISTRAL5_INDEX_MOST");
+            unsetenv("NINFER_MISTRAL5_INDEX_SMALL");
+            unsetenv("NINFER_MISTRAL5_INDEX_WARPS");
+        }
+    }
 }
 
 // A few tokens' projections: matrices of several heights in one launch, every second one in 12 bits.
@@ -288,6 +873,58 @@ void projections(int n, int cols, bool codes) {
             }
         }
     }
+}
+
+// Every projection variant decodes 12-bit columns and multiplies exactly as the plain BF16 words
+// do: the same matrices, coded on the device or held as their BF16 words, give bit-identical
+// outputs at every token count and column width, FP32 and BF16 outputs alike.
+void projection_variants(int n, int cols) {
+    const int rows[] = {40, 4, 512, 33};
+    const int count  = int(sizeof(rows) / sizeof(rows[0]));
+    Array<B> x(std::size_t(n) * cols);
+    x.random();
+    std::vector<std::unique_ptr<Array<B>>> weights;
+    std::vector<Coded> coded;
+    std::vector<DeviceBuffer> outs;
+    for (int i = 0; i < count; ++i) {
+        weights.push_back(std::make_unique<Array<B>>(std::size_t(rows[i]) * cols));
+        weights.back()->random(.1f);
+        coded.emplace_back(*weights.back());
+        const bool fp32 = i == 2;
+        outs.emplace_back(std::size_t(n) * rows[i] * (fp32 ? sizeof(float) : sizeof(B)));
+    }
+    const auto run = [&](int variant, bool mixed_coded) {
+        k::set_project_variant(variant);
+        std::vector<k::Projection> list;
+        for (int i = 0; i < count; ++i) {
+            const bool use_coded = mixed_coded && i != 3;
+            const Matrix m{use_coded ? coded[std::size_t(i)].device->p : weights[std::size_t(i)]->p(),
+                           use_coded};
+            list.push_back({m, outs[std::size_t(i)].p, rows[i], i == 2});
+        }
+        k::project(list.data(), count, x.p(), cols, n, nullptr);
+        std::vector<std::vector<std::uint8_t>> out;
+        for (DeviceBuffer& o : outs) {
+            std::vector<std::uint8_t> bytes(o.bytes);
+            o.copy_to_host(bytes.data(), bytes.size());
+            out.push_back(std::move(bytes));
+        }
+        return out;
+    };
+    const auto reference = run(0, false);
+    for (int v = 0; v < k::project_variants; ++v) {
+        for (bool mixed : {false, true}) {
+            const auto got = run(v, mixed);
+            for (int i = 0; i < count; ++i) {
+                expect(got[std::size_t(i)] == reference[std::size_t(i)],
+                       "projection variant " + std::to_string(v) +
+                           (mixed ? " coded" : " plain") + " output differs at part " +
+                           std::to_string(i) + ", n " + std::to_string(n) + ", cols " +
+                           std::to_string(cols));
+            }
+        }
+    }
+    k::set_project_variant(-1);
 }
 
 void routing() {
@@ -403,7 +1040,8 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
 // The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
 // a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
 // kernel's FP16 products).
-void products(int n, int used, bool tabled = false) {
+void products(int n, int used, bool tabled = false, int tile = 0,
+              std::vector<B>* captured = nullptr) {
     constexpr int bytes = latent * width / 32 * 17;
     const int pairs     = n * selected;
     // A tail past the last expert, as the banks keep: the GGUF decoder reads up to three bytes past
@@ -443,10 +1081,11 @@ void products(int n, int used, bool tabled = false) {
         table.upload();
     }
     k::moe(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
-           workspace.p, n, nullptr);
+           workspace.p, n, nullptr, tile);
     mid.load();
     y.load();
     out.load();
+    if (captured != nullptr) { *captured = out.host; }
     const double mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
     auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input) {
         double z = 0;
@@ -486,6 +1125,82 @@ void products(int n, int used, bool tabled = false) {
             close(out[t * latent + i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
         }
     }
+}
+
+// Every narrow variant gives the four-thread kernel's products bit for bit, with and without the
+// expert-pointer table: the CPU's rows (cpu_rows.h) are that kernel's bit for bit.
+void narrow_variants() {
+    constexpr int bytes = latent * width / 32 * 17;
+    const int pairs     = selected;
+    Array<unsigned char> up(std::size_t(pairs) * bytes + 64), down(std::size_t(pairs) * bytes + 64);
+    for (auto* u : {&up, &down}) {
+        for (std::size_t i = 0; i < u->host.size(); ++i) {
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+        }
+        u->upload();
+    }
+    Array<int> ids(pairs);
+    for (int i = 0; i < pairs; ++i) { ids[i] = i; }
+    ids.upload();
+    Array<B> x(latent), mid(pairs * width), y(pairs * latent);
+    x.random();
+    Layer layer{};
+    layer.w1 = up.p();
+    layer.w2 = down.p();
+    Array<const void*> table(4 * experts);
+    for (int e = 0; e < pairs; ++e) {
+        table[e]               = up.p() + std::size_t(e) * bytes;
+        table[3 * experts + e] = down.p() + std::size_t(e) * bytes;
+    }
+    table.upload();
+    const auto capture = [](Array<B>& a) {
+        a.load();
+        const auto* p = reinterpret_cast<const std::uint8_t*>(a.host.data());
+        return std::vector<std::uint8_t>(p, p + a.host.size() * sizeof(B));
+    };
+    std::vector<std::uint8_t> ref_mid, ref_y;
+    for (int v = 0; v < k::narrow_variants; ++v) {
+        for (bool tabled : {false, true}) {
+            k::set_narrow_variant(v);
+            k::narrow_experts(layer, tabled ? table.p() : nullptr, ids.p(), x.p(), mid.p(), y.p(),
+                              1, nullptr);
+            const auto got_mid = capture(mid);
+            const auto got_y   = capture(y);
+            if (v == 0 && !tabled) {
+                ref_mid = got_mid;
+                ref_y   = got_y;
+            } else if (got_mid != ref_mid || got_y != ref_y) {
+                throw std::runtime_error("narrow variant " + std::to_string(v) +
+                                         (tabled ? " (table)" : "") +
+                                         " products differ from the base kernel");
+            }
+        }
+    }
+    const int tokens = 2, all_pairs = tokens * selected;
+    Array<int> repeated(all_pairs);
+    const int pattern[] = {0, 0, 1, 0, 2, 2, 3, 1, 0, 2};
+    for (int i = 0; i < all_pairs; ++i) { repeated.host[i] = pattern[i % selected]; }
+    repeated.upload();
+    Array<B> many_x(tokens * latent), many_mid(all_pairs * width), many_y(all_pairs * latent);
+    many_x.random();
+    for (bool tabled : {false, true}) {
+        k::set_narrow_variant(0);
+        k::set_narrow_group(0);
+        k::narrow_experts(layer, tabled ? table.p() : nullptr, repeated.p(), many_x.p(),
+                          many_mid.p(), many_y.p(), tokens, nullptr);
+        const auto want_mid = capture(many_mid);
+        const auto want_y   = capture(many_y);
+        k::set_narrow_variant(4);
+        k::set_narrow_group(1);
+        k::narrow_experts(layer, tabled ? table.p() : nullptr, repeated.p(), many_x.p(),
+                          many_mid.p(), many_y.p(), tokens, nullptr);
+        if (capture(many_mid) != want_mid || capture(many_y) != want_y) {
+            throw std::runtime_error("narrow grouped pair products differ from the base kernel" +
+                                     std::string(tabled ? " (table)" : ""));
+        }
+    }
+    k::set_narrow_group(-1);
+    k::set_narrow_variant(-1);
 }
 
 // The power of two at or above a 128's largest magnitude over 448, in FP32; 0 for zeros.
@@ -738,16 +1453,6 @@ void unrotate(std::vector<double>& x) {
     }
 }
 
-// The RMS of the errors over the RMS of the reference.
-struct RowError {
-    double num = 0, den = 0;
-    void add(double got, double want) {
-        num += (got - want) * (got - want);
-        den += want * want;
-    }
-    [[nodiscard]] double rel() const { return den > 0 ? std::sqrt(num / den) : std::sqrt(num); }
-};
-
 // A target layer's coded rows (kv_rows.h): the earlier positions' rows stored by draft_cache, the
 // call's by attend. Decoded on the host, each row's keys and values stay within the coding's
 // bounds of the E4M3-rounded originals, its index keys are their exact E4M3 codes, and the
@@ -972,6 +1677,45 @@ void pixtral() {
     }
 }
 
+// The 64-pair grouped tile and the 128-pair tile give the same bytes for every pair, however
+// unevenly an expert's pairs fall across tiles or fill the last one.
+void grouped_tiles() {
+    for (int n : {17, 64, 190}) {
+        const auto seed = rng;
+        std::vector<B> auto_tile, tile64, tile128;
+        rng = seed;
+        products(n, 14, false, 0, &auto_tile);
+        rng = seed;
+        products(n, 14, false, 64, &tile64);
+        rng = seed;
+        products(n, 14, false, 128, &tile128);
+        expect(auto_tile.size() == tile64.size() && auto_tile.size() == tile128.size(),
+               "grouped tile output size");
+        expect(std::memcmp(auto_tile.data(), tile64.data(), auto_tile.size() * sizeof(B)) == 0 &&
+                   std::memcmp(auto_tile.data(), tile128.data(), auto_tile.size() * sizeof(B)) == 0,
+               "grouped 64-pair tile differs from 128-pair tile");
+    }
+}
+// The index score buffer holds every pass's rows at any context up to 1M, and large contexts use
+// the 264 MiB target rather than 128 rows of the widest stride (which would be twice that).
+void index_memory_bounds() {
+    using namespace ninfer::models::mistral5::kernels;
+    constexpr int kLargest = 1048576;
+    for (int n : {1, 3, 2048, 4096, 8192}) {
+        const std::size_t bytes = index_scores_bytes(kLargest, n);
+        expect(bytes > 0, "index score buffer size");
+        expect(bytes <= (std::size_t(264) << 20) || n < 64,
+               "index score buffer exceeds its target");
+        for (int limit : {2048, 4096, 65536, 262144, 524288, 785000, kLargest}) {
+            const int rows = index_rows(limit, n);
+            expect(rows >= 1 && rows <= n, "index score rows");
+            const std::size_t used =
+                std::size_t(rows) * std::size_t(index_stride(limit)) * sizeof(unsigned);
+            expect(used <= bytes, "index score pass exceeds the buffer");
+        }
+    }
+}
+
 } // namespace
 
 std::string fp8_rows_mismatch(); // test_fp8_rows.cu
@@ -987,8 +1731,27 @@ int main() {
         for (int n : {1, 2, 3, 7}) {
             for (bool codes : {false, true}) { projections(n, n == 3 ? 768 : 3072, codes); }
         }
+        for (int n : {1, 2, 4, 8}) {
+            for (int cols : {768, 3072}) {
+                if (n == 8 && cols != 768) { continue; }
+                projection_variants(n, cols);
+            }
+        }
+        for (int n : {1, 2, 4, 8}) {
+            for (int cols : {768, 3072}) {
+                if (n == 8 && cols != 768) { continue; }
+                projection_q8_variants(n, cols);
+            }
+        }
         decoded(1001, 3072);
         decoded(64, 12288);
+        decoded_q8(40, 3072);
+        decoded_q8(64, 12288);
+        for (int n : {1, 2, 3, 7}) {
+            projections_q8(n, n == 3 ? 768 : 3072);
+        }
+        q8_quality(256, 1536);
+        q8_wide(200, 1536, 16);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);
@@ -1003,10 +1766,13 @@ int main() {
         }
         routing();
         products(1, selected);
+        narrow_variants();
         products(6, 14);
         products(190, 14);
         products(190, 14, true);
         products(2048, 40, true);
+        grouped_tiles();
+        index_memory_bounds();
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
             throw std::runtime_error(why);
         }
@@ -1014,6 +1780,9 @@ int main() {
         for (const auto [fp8, round_kv] : rows) {
             attention(100, 2, fp8, round_kv); // pieces past the positions stay empty
             attention(index_top + 500, 1, fp8, round_kv);
+            attention(index_top + 500, 4, fp8, round_kv);
+            attention(index_top + 500, 8, fp8, round_kv);
+            attention(index_top + 500, 9, fp8, round_kv);
             attention(30000, 3, fp8, round_kv);
             attention(index_top - 1, 5, fp8, round_kv);
             attention(index_top - 20, 41, fp8, round_kv);
@@ -1032,6 +1801,38 @@ int main() {
             coded_attention(form, name, index_top - 1, 5, key_bound, value_bound);
             coded_attention(form, name, 6000, 17, key_bound, value_bound);
         }
+        index_kernel_variants();
+        for (const auto& [form, round_kv] : {std::pair{KvForm::Exact, true},
+                                              std::pair{KvForm::Bf16, true},
+                                              std::pair{KvForm::Bf16, false}}) {
+            streamed_attention(form, round_kv, 20, 2, false, true);
+            streamed_attention(form, round_kv, 100, 2, false, false);
+            streamed_attention(form, round_kv, index_top + 500, 3, false, true);
+            streamed_attention(form, round_kv, index_top + 500, 4, false, true);
+            streamed_attention(form, round_kv, 30000, 1, false, true);
+            streamed_attention(form, round_kv, index_top - 20, 41, true, false);
+            // 80-row passes (n=160: forward then reverse 80-token blocks) against all-device.
+            streamed_attention(form, round_kv, index_top + 500, 160, false, true, 80);
+        }
+        // The production four-warp kernel stays reachable for one-build A/B through its two
+        // toggles; check it against the same oracle at the paths they select.
+        setenv("NINFER_MISTRAL5_INDEX_SMALL", "4", 1);
+        attention(index_top + 500, 4, true, true);
+        attention(30000, 3, true, true);
+        unsetenv("NINFER_MISTRAL5_INDEX_SMALL");
+        setenv("NINFER_MISTRAL5_INDEX_SMALL", "0", 1);
+        attention(index_top + 500, 4, true, true);
+        unsetenv("NINFER_MISTRAL5_INDEX_SMALL");
+        setenv("NINFER_MISTRAL5_INDEX_WARPS", "4", 1);
+        attention(index_top + 500, 8, true, true);
+        attention(6000, 17, true, true);
+        unsetenv("NINFER_MISTRAL5_INDEX_WARPS");
+        setenv("NINFER_MISTRAL5_INDEX_SAMPLE", "strided", 1);
+        attention(30000, 1, true, true);
+        unsetenv("NINFER_MISTRAL5_INDEX_SAMPLE");
+        setenv("NINFER_MISTRAL5_INDEX_SELECT_WARPS", "8", 1);
+        attention(30000, 1, true, true);
+        unsetenv("NINFER_MISTRAL5_INDEX_SELECT_WARPS");
         draft();
         pixtral();
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";

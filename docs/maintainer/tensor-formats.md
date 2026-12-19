@@ -36,6 +36,7 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `q5_g64_fp16` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `q6_g64_fp16` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `q8_g32_fp16` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+| `q8_g128_fp16` | 8 | 128 | `[-127, 127]` | one binary16 scale/group | 8.125 |
 | `t2_g128_fp16` | 2 | 128 | `[-1, 1]` | one binary16 scale/group | 2.125 |
 
 The block-scaled floating-point weight format is:

@@ -5,6 +5,7 @@
 #include "artifact/formats.h"
 #include "artifact/reader.h"
 #include "core/arena.h"
+#include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/pinned_memory.h"
@@ -312,6 +313,8 @@ struct SequenceCore<Instance>::Impl {
     std::unique_ptr<PinnedHostBuffer> host_spec;
 
     std::thread worker;
+    // The hot GPU handshake/spin thread's CPU from the CPU layout; -1: left where it runs.
+    int worker_cpu_ = -1;
 
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
         : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
@@ -432,7 +435,17 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
+        if (options.expert_residency != ExpertResidency::Device) {
+            const CpuLayout layout = configured_cpu_layout(
+                {options.hybrid_experts.cpu_cores, options.hybrid_experts.cpu_threads,
+                 options.hybrid_experts.service_cpus});
+            if (layout.pin_aux && !layout.aux_cpus.empty()) {
+                worker_cpu_ = layout.aux_cpus.size() > 1 ? layout.aux_cpus[1]
+                                                         : layout.aux_cpus.front();
+            }
+        }
         worker = std::thread([this] {
+            if (worker_cpu_ >= 0) { (void)pin_thread_to_cpu(worker_cpu_); }
             const DeviceWaitWatch watched(device, "sequence worker");
             device.bind_to_current_thread();
             loop();
@@ -3134,6 +3147,13 @@ RuntimeStats SequenceCore<Instance>::runtime_stats() const {
     const auto memory = impl_->instance.executor->memory().experts;
     stats.experts.slots = memory.cache_slots + memory.lent_slots;
     stats.experts.transferred_bytes = experts.copied_bytes;
+    stats.experts.lookahead_experts = experts.lookahead_experts;
+    stats.experts.lookahead_used = experts.lookahead_used;
+    stats.experts.lookahead_bytes = experts.lookahead_bytes;
+    stats.experts.lookahead_device_bytes = experts.lookahead_device_bytes;
+    if constexpr (requires { impl_->instance.executor->phase_stats(); }) {
+        stats.phase_timing = impl_->instance.executor->phase_stats();
+    }
     return stats;
 }
 

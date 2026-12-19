@@ -174,6 +174,12 @@ struct ExpertResidencyStats {
     std::uint64_t admitted          = 0;
     std::uint64_t transferred_bytes = 0;
     std::uint32_t slots             = 0;
+    // Narrow-call router lookahead (Mistral 5 host experts): experts copied ahead into staging,
+    // routed misses served from staging, and the host and device bytes copied.
+    std::uint64_t lookahead_experts      = 0;
+    std::uint64_t lookahead_used         = 0;
+    std::uint64_t lookahead_bytes        = 0;
+    std::uint64_t lookahead_device_bytes = 0;
     // Flash-Next GGUF. Buffered reads in miss service and in the cache/prompt
     // ring are disjoint. Service time includes those misses' reads.
     std::uint64_t miss_requests        = 0;
@@ -183,6 +189,20 @@ struct ExpertResidencyStats {
     std::uint64_t cache_read_bytes     = 0;
     std::uint64_t cache_grown_bytes    = 0;
     std::uint64_t cache_released_bytes = 0;
+};
+
+// Mistral 5 Nano host/disk expert call phases when NINFER_PHASE_TIMING is enabled: per call kind
+// (prompt, decode, verify, draft), the GPU call time and its dense, host-service wait and expert
+// compute parts, the copy-engine event time of the calls' copies, and host stream-sync time.
+struct PhaseTimingStats {
+    static constexpr int kKinds = 4;
+    std::uint64_t calls[kKinds]{};
+    double gpu_seconds[kKinds]{};
+    double dense_seconds[kKinds]{};
+    double wait_seconds[kKinds]{};
+    double expert_seconds[kKinds]{};
+    double copies_seconds[kKinds]{};
+    double sync_seconds[kKinds]{};
 };
 
 } // namespace ninfer

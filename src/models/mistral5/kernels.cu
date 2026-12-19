@@ -367,7 +367,90 @@ __global__ void store_kernel(Attention a, void* cache, const int* position, int 
             store_block<VC>(x, row + L.values + half * code_bytes(VC) / 2,
                             row + L.value_scales + half * scale_bytes(VC) / 2, false);
         }
-        if (part == 4 && i < L.bytes - L.index_scale - 1) { row[L.index_scale + 1 + i] = 0; }
+        if (part == 4 && i < L.index - L.index_scale - 1) { row[L.index_scale + 1 + i] = 0; }
+    }
+}
+
+// Encodes a BF16-form row's 128 index keys (already rounded to E4M3 by store) into the compact
+// streamed index array: 128 E4M3 codes of their common power-of-two scale and its exponent byte.
+// store rounds every layer's index keys to E4M3, so the BF16 values of a BF16-form row (the MTP
+// layer, or target layers under --kv-dtype bf16) are exactly E4M3 times a power of two. The
+// widest stored value's scale (ceil-to-a-power-of-two of max / 448, the rule round_fp8 uses) is
+// no larger than the one store chose; E4M3 represents every stored value at that scale without
+// loss, so widening the codes yields the same BF16 values the row holds.
+__device__ __forceinline__ void encode_index_row(const __nv_bfloat16* values, unsigned char* codes,
+                                                 unsigned char* scale_byte, int tid,
+                                                 float* scratch) {
+    const float v   = __bfloat162float(values[tid]);
+    float magnitude = fabsf(v);
+#pragma unroll
+    for (int offset = 16; offset; offset >>= 1) {
+        magnitude = fmaxf(magnitude, __shfl_xor_sync(0xffffffffu, magnitude, offset));
+    }
+    if ((tid & 31) == 0) { scratch[tid >> 5] = magnitude; }
+    __syncthreads();
+    const float largest  = fmaxf(fmaxf(scratch[0], scratch[1]), fmaxf(scratch[2], scratch[3]));
+    __syncthreads(); // every thread has read scratch before a later row reuses it
+    const unsigned bits  = __float_as_uint(largest / 448.0f);
+    const unsigned ebits = (bits + 0x7fffffU) & 0x7f800000U;
+    const float s        = __uint_as_float(ebits);
+    const float inv      = s != 0.0f ? 1.0f / s : 0.0f;
+    codes[tid] = v == 0.0f
+                     ? static_cast<unsigned char>((__float_as_uint(v) >> 24) & 0x80U)
+                     : __nv_cvt_float_to_fp8(v * inv, __NV_SATFINITE, __NV_E4M3);
+    if (tid == 0) { *scale_byte = static_cast<unsigned char>(ebits >> 23); }
+}
+
+// A streamed layer's rows after store has written them to its host copy (cache): the latest
+// rows enter the resident ring (with the position each slot holds), the whole history of a wide
+// call enters its staging copy, and every row's index keys enter the compact index array.
+template <KvForm F>
+__global__ void stream_import_kernel(Attention a, const void* cache, const int* position, int n,
+                                     int shift) {
+    const int t  = blockIdx.x;
+    const int at = *position + t + shift;
+    if (t >= n || at < 0) { return; }
+    constexpr RowLayout L = row_layout(F);
+    const int stored      = a.stream_compact ? L.index : L.bytes;
+    const auto* host      = static_cast<const unsigned char*>(cache) + std::int64_t(at) * L.bytes;
+    const int tid         = threadIdx.x;
+    // Only the latest ring window enters the ring: when a call writes more positions than the
+    // ring has slots, two positions in the call would otherwise race for one slot and its tag.
+    const int last   = *position + shift + n;
+    const int newest = a.stream_ring_slots > 0 && last > a.stream_ring_slots
+                           ? last - a.stream_ring_slots : 0;
+    if (a.stream_ring != nullptr && a.stream_ring_slots > 0 && at >= newest) {
+        const int slot = at % a.stream_ring_slots;
+        auto* dst      = a.stream_ring + std::int64_t(slot) * stored;
+        for (int i = tid * 16; i < stored; i += blockDim.x * 16) {
+            *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(host + i);
+        }
+        if (tid == 0 && a.stream_ring_tag != nullptr) { a.stream_ring_tag[slot] = at; }
+    }
+    if (a.stream_staged && a.stream_stage != nullptr) {
+        auto* dst = a.stream_stage + std::int64_t(at) * L.bytes;
+        if (dst != host) {
+            for (int i = tid * 16; i < L.bytes; i += blockDim.x * 16) {
+                *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(host + i);
+            }
+        }
+    }
+    if (a.index_codes != nullptr) {
+        if constexpr (F == KvForm::Bf16) {
+            __shared__ float magnitudes[4];
+            encode_index_row(reinterpret_cast<const __nv_bfloat16*>(host + L.index),
+                             a.index_codes + std::int64_t(at) * 128, a.index_scales + at, tid,
+                             magnitudes);
+        } else {
+            auto* dst = a.index_codes + std::int64_t(at) * 128;
+            for (int i = tid * 16; i < 128; i += blockDim.x * 16) {
+                *reinterpret_cast<uint4*>(dst + i) =
+                    *reinterpret_cast<const uint4*>(host + L.index + i);
+            }
+            if (tid == 0 && a.index_scales != nullptr) {
+                a.index_scales[at] = host[L.index_scale];
+            }
+        }
     }
 }
 
@@ -375,7 +458,11 @@ void store(Attention a, void* cache, const int* position, int n, int parts, int 
            cudaStream_t stream) {
     with_form(a.form, [&](auto form) {
         store_kernel<form()><<<dim3(n, parts), 128, 0, stream>>>(a, cache, position, shift);
+        if (a.stream_ring != nullptr || a.index_codes != nullptr || a.stream_stage != nullptr) {
+            stream_import_kernel<form()><<<n, 128, 0, stream>>>(a, cache, position, n, shift);
+        }
     });
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Chunk `lane` (values 8 lane .. 8 lane + 7) of a row's keys (Part 0) or values (1), widened to
@@ -412,6 +499,30 @@ __device__ __forceinline__ float heads_sum(float d0, float d1) {
     return k;
 }
 
+// The row of position p in a streamed layer (kernels.h Attention: stream_*).
+template <KvForm F>
+__device__ __forceinline__ const unsigned char* stream_row(const Attention& a, const void* cache,
+                                                           int t, int slot, int p,
+                                                           int end_of_call) {
+    constexpr RowLayout L = row_layout(F);
+    const int stored      = a.stream_compact ? L.index : L.bytes;
+    if (a.stream_staged && a.stream_stage != nullptr) {
+        return a.stream_stage + std::int64_t(p) * L.bytes;
+    }
+    if (a.stream_ring == nullptr) {
+        return static_cast<const unsigned char*>(cache) + std::int64_t(p) * L.bytes;
+    }
+    if (a.stream_ring_slots > 0) {
+        const int low = end_of_call > a.stream_ring_slots ? end_of_call - a.stream_ring_slots : 0;
+        const int at  = p % a.stream_ring_slots;
+        if (p >= low && p < end_of_call &&
+            (a.stream_ring_tag == nullptr || a.stream_ring_tag[at] == p)) {
+            return a.stream_ring + std::int64_t(at) * stored;
+        }
+    }
+    return a.stream_gather + (std::int64_t(t) * index_top + slot) * stored;
+}
+
 // Heads a block of attention_kernel: two share each row it widens, and its 16 KiB of weights leave
 // room for four blocks on a Turing SM (four heads a block took 40% longer on the Quadro RTX 6000).
 constexpr int kHeads = 2;
@@ -434,7 +545,7 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     const int span = index_top / int(gridDim.y), first = int(blockIdx.y) * span;
     const int last = min(count, first + span);
     const int* top = a.top + t * index_top;
-    const auto* base = static_cast<const unsigned char*>(cache);
+    const int n_tokens = int(gridDim.x) / (16 / H);
     float q[H][8], high[H], sum[H], mine = -FLT_MAX;
     if constexpr (rotated(F)) {
         float* turned = &score[0][0]; // [head][256]
@@ -471,7 +582,8 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
 #pragma unroll
     for (int h = 0; h < H; ++h) { high[h] = -FLT_MAX, sum[h] = 0.f; }
     for (int p = first + warp; p < last; p += 8) {
-        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        const unsigned char* r =
+            stream_row<F>(a, cache, t, p, end > index_top ? top[p] : p, *position + n_tokens);
         float k[8];
         widen8<F, 0>(r, lane, k);
         float dot[H];
@@ -516,7 +628,8 @@ __global__ void __launch_bounds__(256) attention_kernel(Attention a, const void*
     }
     float acc[H][8] = {};
     for (int p = first + warp; p < last; p += 8) {
-        const unsigned char* r = base + std::int64_t(end > index_top ? top[p] : p) * row_bytes;
+        const unsigned char* r =
+            stream_row<F>(a, cache, t, p, end > index_top ? top[p] : p, *position + n_tokens);
         float v[8];
         widen8<F, 1>(r, lane, v);
 #pragma unroll
@@ -715,9 +828,10 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 
 void moe(const Layer& l, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream) {
+         cudaStream_t stream, int tile_pairs) {
     if (n * selected >= grouped_pairs) {
-        grouped_experts(l, table, ids, input, intermediate, products, workspace, n, stream);
+        grouped_experts(l, table, ids, input, intermediate, products, workspace, n, stream,
+                        tile_pairs);
     } else {
         narrow_experts(l, table, ids, input, intermediate, products, n, stream);
     }
@@ -762,10 +876,107 @@ void norm(const B* x, Weight weight, Weight bias, B* out, int dim, int n, cudaSt
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// A narrow streamed call's non-resident selected rows: copies each one from the host copy into
+// the gather buffer (`stream_gather`), leaving resident rows (the ring's tag names the position)
+// to the attention. One warp a selected slot (grid x: slot groups of four, y: token), its 32
+// lanes loading 16-byte words of the row in order, so a decode call (one token) still has 512
+// blocks in flight and saturates the bus instead of running one block over 2,048 rows.
+__global__ void __launch_bounds__(128) gather_stream_kernel(Attention a, const void* host,
+                                                            const int* position, int n,
+                                                            int row_bytes, int stored_bytes) {
+    const int t         = blockIdx.y;
+    const int lane      = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int slot      = int(blockIdx.x) * int(blockDim.x >> 5) + warp;
+    const int end       = *position + t + 1;
+    const int count     = end < index_top ? end : index_top;
+    if (slot >= count || t >= n) { return; }
+    const int world_end = *position + n;
+    const int ring_low  = a.stream_ring_slots > 0 && world_end > a.stream_ring_slots
+                              ? world_end - a.stream_ring_slots
+                              : 0;
+    const int p = end > index_top ? a.top[std::int64_t(t) * index_top + slot] : slot;
+    const int ring_slot = a.stream_ring_slots > 0 ? p % a.stream_ring_slots : 0;
+    if (a.stream_ring_slots > 0 && p >= ring_low && p < world_end &&
+        a.stream_ring_tag != nullptr && a.stream_ring_tag[ring_slot] == p) {
+        return; // resident: the attention reads the ring
+    }
+    if (p < 0 || p >= world_end) { return; }
+    const int words = stored_bytes / 16;
+    const auto* src = reinterpret_cast<const uint4*>(static_cast<const unsigned char*>(host) +
+                                                     std::int64_t(p) * row_bytes);
+    auto* dst       = reinterpret_cast<uint4*>(a.stream_gather +
+                                     (std::int64_t(t) * index_top + slot) * stored_bytes);
+    for (int w = lane; w < words; w += 32) { dst[w] = src[w]; }
+}
+
+template <KvForm F>
+__global__ void stream_rebuild_kernel(Attention a, const void* host, int positions) {
+    constexpr RowLayout L = row_layout(F);
+    const int stored      = a.stream_compact ? L.index : L.bytes;
+    const auto* src       = static_cast<const unsigned char*>(host);
+    const int tid         = threadIdx.x;
+    for (int p = blockIdx.x; p < positions; p += gridDim.x) {
+        const auto* row = src + std::int64_t(p) * L.bytes;
+        if (a.stream_ring != nullptr && a.stream_ring_slots > 0 &&
+            p >= positions - a.stream_ring_slots) {
+            const int slot = p % a.stream_ring_slots;
+            auto* dst      = a.stream_ring + std::int64_t(slot) * stored;
+            for (int i = tid * 16; i < stored; i += blockDim.x * 16) {
+                *reinterpret_cast<uint4*>(dst + i) = *reinterpret_cast<const uint4*>(row + i);
+            }
+            if (tid == 0 && a.stream_ring_tag != nullptr) { a.stream_ring_tag[slot] = p; }
+        }
+        if (a.index_codes != nullptr) {
+            if constexpr (F == KvForm::Bf16) {
+                __shared__ float magnitudes[4];
+                encode_index_row(reinterpret_cast<const __nv_bfloat16*>(row + L.index),
+                                 a.index_codes + std::int64_t(p) * 128, a.index_scales + p, tid,
+                                 magnitudes);
+            } else {
+                auto* dst = a.index_codes + std::int64_t(p) * 128;
+                for (int i = tid * 16; i < 128; i += blockDim.x * 16) {
+                    *reinterpret_cast<uint4*>(dst + i) =
+                        *reinterpret_cast<const uint4*>(row + L.index + i);
+                }
+                if (tid == 0 && a.index_scales != nullptr) {
+                    a.index_scales[p] = row[L.index_scale];
+                }
+            }
+        }
+    }
+}
+
+} // namespace
+
+void stream_rebuild(Attention a, const void* host, int positions, int ring_slots,
+                    cudaStream_t stream) {
+    if (!(positions > 0)) { return; }
+    a.stream_ring_slots = ring_slots;
+    const int grid = std::min(positions, 1024);
+    with_form(a.form, [&](auto form) {
+        stream_rebuild_kernel<form()><<<grid, 128, 0, stream>>>(a, host, positions);
+    });
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void attend(Attention a, void* cache, const int* position, int limit, int rows, float* parts, int n,
             cudaStream_t stream) {
     store(a, cache, position, n, a.idx_q ? 9 : 5, 0, stream);
     if (limit > index_top) { select_positions(a, cache, position, limit, rows, n, stream); }
+    // When the ring holds every position of this call (the whole context is shorter than the
+    // ring), every selected row is resident and stream_row reads it from the ring: no gather.
+    if (a.stream_ring != nullptr && !a.stream_staged && a.stream_gather != nullptr &&
+        !(a.stream_ring_slots > 0 && limit <= a.stream_ring_slots)) {
+        const RowLayout layout   = row_layout(a.form);
+        const int full_row_bytes = layout.bytes;
+        const int stored_bytes   = a.stream_compact ? layout.index : layout.bytes;
+        const int blocks         = (index_top + 3) / 4;
+        gather_stream_kernel<<<dim3(blocks, n), 128, 0, stream>>>(
+            a, cache, position, n, full_row_bytes, stored_bytes);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (!attend_tiles(a, cache, position, parts, n, stream)) {
         // A decode or draft check: sixteen blocks, one a head, would leave the card nearly idle.
         // The same pieces at every such width keep a token's result the same with and without

@@ -34,6 +34,10 @@ private:
 class ExpertSplit {
 public:
     ExpertSplit();
+    // Refit the CPU prior line to a + b x (x in megabytes, t in microseconds); the copy line
+    // keeps its prior. Lets a family with a faster or slower CPU rows kernel start closer to its
+    // measured side instead of waiting for the fit to pull away from the generic prior.
+    void set_cpu_prior(double a, double b) { cpu_ = TimeFit(a, b); }
     // The CPU's work on one expert of `megabytes` stored bytes with `pairs` pairs: the decode of
     // each stored block serves every token, a token's products add about a quarter.
     [[nodiscard]] static double cpu_work(double megabytes, int pairs);

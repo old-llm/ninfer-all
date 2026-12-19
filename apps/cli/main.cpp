@@ -349,6 +349,29 @@ void print_generation_summary(const ninfer::GenerationResult& result,
             print_metric("expert CPU routes", format_percent(experts.cpu_routes, experts.routes));
         }
         print_metric("expert transfers", moved.str());
+        if (experts.lookahead_experts != 0 || experts.lookahead_used != 0) {
+            std::ostringstream look;
+            look << experts.lookahead_experts << " copied, " << experts.lookahead_used
+                 << " used, " << std::fixed << std::setprecision(1)
+                 << double(experts.lookahead_bytes) / 1048576.0 << " MiB ahead, "
+                 << double(experts.lookahead_device_bytes) / 1048576.0 << " MiB from staging";
+            print_metric("expert lookahead", look.str());
+        }
+    }
+    const ninfer::PhaseTimingStats& phase = stats.phase_timing;
+    constexpr const char* phase_names[ninfer::PhaseTimingStats::kKinds] = {"prompt", "decode",
+                                                                         "verify", "draft"};
+    for (int k = 0; k < ninfer::PhaseTimingStats::kKinds; ++k) {
+        const std::uint64_t calls = phase.calls[k];
+        if (calls == 0) { continue; }
+        std::ostringstream line;
+        line << calls << " calls, " << std::fixed << std::setprecision(2)
+             << 1e3 * phase.gpu_seconds[k] / static_cast<double>(calls) << " ms/call"
+             << std::setprecision(3) << "; gpu " << phase.gpu_seconds[k] << " s, dense "
+             << phase.dense_seconds[k] << " s, wait " << phase.wait_seconds[k] << " s, expert "
+             << phase.expert_seconds[k] << " s, copies " << phase.copies_seconds[k] << " s, sync "
+             << phase.sync_seconds[k] << " s";
+        print_metric(std::string("phase ") + phase_names[k], line.str());
     }
 }
 

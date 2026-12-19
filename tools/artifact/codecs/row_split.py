@@ -135,6 +135,10 @@ def encode_row_split(
         raise ValueError("codes and scales must be on the same device")
     if spec.code_bias and bool(((codes < spec.qmin) | (codes > spec.qmax)).any()):
         raise ValueError("Q2 codes must be in [-1, 2]")
+    if spec.bits == 8 and not spec.code_bias and bool(
+        ((codes < spec.qmin) | (codes > spec.qmax)).any()
+    ):
+        raise ValueError(f"{spec.name} codes must be in [{spec.qmin}, {spec.qmax}]")
     if spec.code_bias and not bool(torch.isfinite(scales).all()):
         raise ValueError("Q2 scales must be finite binary16 words")
     grouped = codes.reshape(-1, spec.group_size)

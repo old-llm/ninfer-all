@@ -9,6 +9,7 @@
 // thread, finish every job before a failing side's error and stamp its last job's end before it
 // returns; row tasks must cover a phase's rows once in about three tasks per thread.
 #include "core/cpu_spin_pool.h"
+#include "core/expert_lookahead.h"
 #include "core/expert_split.h"
 #include "core/expert_tier.h"
 
@@ -16,9 +17,15 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <span>
 #include <string>
+#if defined(__linux__)
+#    include <sched.h>
+#endif
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -172,6 +179,211 @@ void tier_settle() {
         refused = true;
     }
     require(refused, "a gain ratio below 1 is refused");
+}
+
+// A prompt's routes accumulate over all its wide calls when prompt_accumulate is set: a long
+// prompt's chunks add up instead of each rescaling the layer to the steady sum, and settle()
+// scales the layer down once and swaps the prompt's most routed experts into the cache under the
+// settle thresholds, even when the round's thresholds would admit none of them.
+void tier_prompt_accumulates() {
+    using State = ExpertTier::State;
+    const auto close = [](float a, double b) {
+        return std::fabs(double(a) - b) <= 1e-5 * (1 + std::fabs(b));
+    };
+    ExpertTierOptions options;
+    options.every             = 4;
+    options.swaps             = 64;
+    options.decay             = 0.75F;
+    options.min_gain          = 2.0F;
+    options.min_count         = 2.0F;
+    options.gain_ratio        = 1.5F;
+    options.prompt_accumulate = true;
+    options.settle_gain_ratio = 1.05F;
+    options.settle_min_gain   = 0.1F;
+    options.settle_min_count  = 0.1F;
+
+    ExpertTier tier({8}, {0}, options);
+    for (std::int32_t e = 0; e < 4; ++e) { tier.set(0, e, State::Held); }
+    // Two chunks: experts 4..7 get 60, 50, 5 and 1 routes; the sum 116 stays below steady(8)=128.
+    tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0, 30, 20, 3, 1}, 8);
+    tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0, 30, 30, 2, 0}, 8);
+    require(close(tier.count(0, 4), 60) && close(tier.count(0, 5), 50) &&
+                close(tier.count(0, 6), 5) && close(tier.count(0, 7), 1),
+            "prompt routes accumulate over chunks without rescaling");
+    const auto settled = tier.settle();
+    require(settled.size() == 4 && settled[0].in == 4 && settled[0].out == 0 &&
+                settled[1].in == 5 && settled[1].out == 1 && settled[2].in == 6 &&
+                settled[2].out == 2 && settled[3].in == 7 && settled[3].out == 3,
+            "settle swaps the prompt's most routed experts into the cache");
+    require(close(tier.count(0, 4), 60), "a settle decays nothing");
+
+    // A long prompt's accumulated sum is scaled down to steady(8)=128 once, at settle.
+    ExpertTier long_prompt({4}, {0}, options);
+    long_prompt.set(0, 0, State::Held);
+    long_prompt.prompt(0, std::vector<std::uint32_t>{0, 100, 0, 0}, 8);
+    long_prompt.prompt(0, std::vector<std::uint32_t>{0, 100, 0, 0}, 8);
+    require(close(long_prompt.count(0, 1), 200), "the accumulated sum stays above steady");
+    const auto scaled = long_prompt.settle();
+    require(scaled.size() == 1 && scaled[0].in == 1 && scaled[0].out == 0,
+            "a long accumulated prompt swaps at settle");
+    require(close(long_prompt.count(0, 1), 128),
+            "settle scales the accumulated prompt down to the steady sum");
+
+    // The settle thresholds are separate from the round's: with the round's defaults no swap happens.
+    ExpertTierOptions strict = options;
+    strict.settle_gain_ratio = strict.settle_min_gain = strict.settle_min_count = -1.0F;
+    ExpertTier strict_tier({8}, {0}, strict);
+    for (std::int32_t e = 0; e < 4; ++e) {
+        strict_tier.set(0, e, State::Held);
+        strict_tier.route(0, e, 0.4F);
+    }
+    strict_tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0, 1, 1, 0, 0}, 8);
+    require(strict_tier.settle().empty(), "the round's thresholds admit no prompt expert");
+    require(close(strict_tier.count(0, 4), 1), "an unsettled prompt keeps its counts");
+    ExpertTier loose_tier({8}, {0}, options);
+    for (std::int32_t e = 0; e < 4; ++e) {
+        loose_tier.set(0, e, State::Held);
+        loose_tier.route(0, e, 0.4F);
+    }
+    loose_tier.prompt(0, std::vector<std::uint32_t>{0, 0, 0, 0, 1, 1, 0, 0}, 8);
+    require(loose_tier.settle().size() == 2, "the settle thresholds admit the prompt's experts");
+
+    // Invalid settle options are refused.
+    bool refused = false;
+    try {
+        ExpertTier bad({4}, {0}, {.settle_gain_ratio = 0.5F});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "a settle gain ratio below 1 is refused");
+    refused = false;
+    try {
+        ExpertTier bad({4}, {0}, {.settle_min_gain = std::numeric_limits<float>::quiet_NaN()});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "a settle min gain below -1 is refused");
+}
+
+// The Mistral 5 long-prompt policy (src/models/mistral5/executor.cpp): 512 experts a layer,
+// top-10 routes, a 2-chunk short prompt's profile-seeded slots (experts 100..139 of each layer)
+// and a skewed long prompt whose hot experts (0..49 of each layer) route 20 times as often as the
+// rest. With the prompt's routes accumulated over every chunk and the settle thresholds, the
+// 80 shared slots end holding the prompt's hottest experts, not the stale profile's.
+void tier_mistral5_long_prompt() {
+    using State = ExpertTier::State;
+    ExpertTierOptions options;
+    options.every             = 4;
+    options.swaps             = 64;
+    options.decay             = 0.95F;
+    options.min_gain          = 0.5F;
+    options.min_count         = 0.25F;
+    options.gain_ratio        = 1.2F;
+    options.prompt_accumulate = true;
+    options.settle_gain_ratio = 1.05F;
+    options.settle_min_gain   = 0.1F;
+    options.settle_min_count  = 0.1F;
+
+    ExpertTier tier({512, 512}, {0, 0}, options);
+    tier.set_free(0, 0);
+    std::vector<ExpertTier::State> states(1024, State::Out);
+    for (std::size_t l = 0; l < 2; ++l) {
+        for (std::int32_t e = 100; e < 140; ++e) {
+            tier.set(l, e, State::Held);
+            states[l * 512 + std::size_t(e)] = State::Held;
+        }
+        std::vector<std::uint64_t> seed(512, 0);
+        for (std::int32_t e = 100; e < 140; ++e) { seed[std::size_t(e)] = 1; }
+        tier.seed(l, seed, 10);
+    }
+    std::vector<std::uint32_t> chunk(512, 0);
+    const std::uint64_t weights = 50 * 20 + 462;
+    for (std::size_t l = 0; l < 2; ++l) {
+        for (std::int32_t e = 0; e < 50; ++e) {
+            chunk[std::size_t(e)] = std::uint32_t(20480ULL * 20 / weights);
+        }
+        for (std::int32_t e = 50; e < 512; ++e) {
+            chunk[std::size_t(e)] = std::uint32_t(20480ULL / weights);
+        }
+        for (int c = 0; c < 32; ++c) { tier.prompt(l, chunk, 10); }
+    }
+    const auto swaps = tier.settle();
+    require(swaps.size() == 80, "every stale slot is traded for a hot prompt expert: " +
+                                    std::to_string(swaps.size()));
+    for (const auto& swap : swaps) {
+        require(swap.in >= 0 && swap.in < 50, "a settle candidate is one of the prompt's hot experts");
+        require(swap.out >= 100 && swap.out < 140, "a settle victim is one of the profile's cold experts");
+        states[std::size_t(swap.out_layer) * 512 + std::size_t(swap.out)] = State::Out;
+        states[std::size_t(swap.layer) * 512 + std::size_t(swap.in)] = State::Held;
+    }
+    std::size_t hot = 0;
+    for (std::size_t i = 0; i < states.size(); ++i) {
+        if (states[i] == State::Held) {
+            ++hot;
+            require(i % 512 < 50, "the cache holds the prompt's hottest experts only");
+        }
+    }
+    require(hot == 80, "the cache keeps its 80 slots");
+}
+
+// prompt_weight blends the counts held before the prompt (the profile seed or earlier counts)
+// with the prompt's own route shares, each side scaled to the steady sum; prompt_settle=false
+// refreshes the counts without returning swaps.
+void tier_prompt_blend() {
+    const auto close = [](float a, double b) {
+        return std::fabs(double(a) - b) <= 1e-4 * (1 + std::fabs(b));
+    };
+    ExpertTierOptions options;
+    options.every             = 4;
+    options.decay             = 0.75F;
+    options.prompt_accumulate = true;
+    options.prompt_weight     = 0.5F;
+    options.settle_gain_ratio = 1.05F;
+    options.settle_min_gain   = 0.1F;
+    options.settle_min_count  = 0.1F;
+    ExpertTier tier({4}, {0}, options);
+    tier.seed(0, std::vector<std::uint64_t>{100, 100, 0, 0}, 8); // steady(8)=128 -> 64,64,0,0
+    tier.set(0, 0, ExpertTier::State::Held);
+    tier.set(0, 1, ExpertTier::State::Held);
+    tier.prompt(0, std::vector<std::uint32_t>{0, 200, 0, 0}, 8);
+    (void)tier.settle();
+    require(close(tier.count(0, 0), 32) && close(tier.count(0, 1), 96),
+            "half prior / half prompt shares sum to the steady sum");
+
+    // prompt_weight is the prompt's share: 0.25 keeps 75% of the prior and 25% of the prompt.
+    ExpertTierOptions blended = options;
+    blended.prompt_weight     = 0.25F;
+    ExpertTier prior_heavy({4}, {0}, blended);
+    prior_heavy.seed(0, std::vector<std::uint64_t>{100, 0, 0, 0}, 8); // steady 128 -> expert 0 = 128
+    prior_heavy.prompt(0, std::vector<std::uint32_t>{0, 100, 0, 0}, 8);
+    (void)prior_heavy.settle();
+    require(close(prior_heavy.count(0, 0), 96) && close(prior_heavy.count(0, 1), 32),
+            "prompt_weight=0.25 is 75% prior / 25% prompt");
+
+    // With no prior, the prompt takes the whole weight; prompt_settle=false returns no swaps.
+    ExpertTierOptions off = options;
+    off.prompt_settle = false;
+    ExpertTier prompt_only({4}, {0}, off);
+    prompt_only.prompt(0, std::vector<std::uint32_t>{0, 100, 0, 0}, 8);
+    require(prompt_only.settle().empty(), "prompt_settle=false returns no swaps");
+    require(close(prompt_only.count(0, 1), 128), "a prompt without a prior scales to steady alone");
+    require(prompt_only.count(0, 0) == 0.0F, "an unrouted expert stays at zero");
+
+    // swap_free_slots=false leaves free slots alone; rounds still swap held slots.
+    ExpertTier free_tier({4}, {0}, {.every = 1, .swaps = 4, .decay = 1.0F, .min_gain = 0.5F,
+                                  .min_count = 0.5F, .gain_ratio = 1.0F, .swap_free_slots = false});
+    free_tier.set_free(0, 2);
+    free_tier.route(0, std::vector<std::int32_t>{1, 1, 1});
+    require(free_tier.end_pass().empty(), "no round uses a free slot when swap_free_slots is off");
+
+    // A prompt_weight outside 0..1 is refused.
+    bool refused = false;
+    try {
+        ExpertTier bad({4}, {0}, {.prompt_weight = 1.5F});
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "a prompt weight above 1 is refused");
 }
 
 // The tier as a plain whole sort states it: held experts coldest first as the pass ended (lower
@@ -406,6 +618,24 @@ void split() {
                     std::to_string(share));
     }
     require(slow_copies.cpu_count(pairs, 2.0, 4) >= 5, "the faster CPU takes nearly all the rest");
+    // A family's CPU prior starts the split near its kernel's speed: with the AVX2 rows' prior
+    // (33 us/MB against copies' 50 us/MB) the CPU takes more of the same misses from the start,
+    // and a fast CPU under the generic prior reaches that share within a few measurements.
+    ExpertSplit avx2_prior;
+    avx2_prior.set_cpu_prior(20.0, 33.0);
+    const auto tuned_share = avx2_prior.cpu_count(pairs, 2.0);
+    require(tuned_share >= 5 && tuned_share < 10,
+            "the AVX2 CPU prior starts with most, not all, misses: " + std::to_string(tuned_share));
+    ExpertSplit adaptive;
+    std::size_t adapted_share = 0;
+    for (int call = 0; call < 4; ++call) {
+        adapted_share = adaptive.cpu_count(pairs, 2.0);
+        // 10 experts of 2 MB: copies 500 us, fast CPU products 250 us, as measured when both ran.
+        adaptive.copied(20.0, 500.0);
+        adaptive.computed(20.0, 250.0);
+    }
+    require(adapted_share >= 5, "auto reaches the faster CPU's share within four calls: " +
+                                    std::to_string(adapted_share));
 }
 
 void pool() {
@@ -503,6 +733,96 @@ void pool() {
     require(parse_cpu_list("0-3,8,10-11") == std::vector<int>{0, 1, 2, 3, 8, 10, 11} &&
                 parse_cpu_list("5") == std::vector<int>{5} && parse_cpu_list("").empty(),
             "a kernel CPU list names each of its CPUs");
+    // Explicit core selection stays inside the affinity mask, one CPU per physical core, and a
+    // pinned pool never runs more threads than selected cores.
+    const auto cores = physical_core_cpus();
+    require(core_cpus_for(std::span<const int>{}).empty(), "an empty request selects no cores");
+    const auto chosen = core_cpus_for(std::span<const int>(&cores.front(), 1));
+    require(chosen.size() == 1, "one requested core selects one CPU");
+    {
+        CpuSpinPool single(8, true, std::span<const int>(&cores.front(), 1));
+        require(single.threads() == 1, "a pinned pool clamps its threads to selected cores");
+    }
+    // Service/aux CPU layout: on the test host cpuset (physical cores 0,1,2,6-22) 17 workers take
+    // 1,2,6-20, the service and handshake threads get 21 and 22, and core 0 is left spare; the
+    // unpinned-service arm keeps the same worker placement; explicit pool or service lists agree.
+    std::vector<int> ct = {0, 1, 2};
+    for (int cpu = 6; cpu <= 22; ++cpu) { ct.push_back(cpu); }
+    std::vector<int> expected_17 = {1, 2};
+    for (int cpu = 6; cpu <= 20; ++cpu) { expected_17.push_back(cpu); }
+    const auto layout17 = plan_cpu_layout(ct, {}, {}, 17, true);
+    require(layout17.worker_threads == 17 && layout17.worker_cores == expected_17 &&
+                layout17.aux_cpus == std::vector<int>{21, 22} && layout17.pin_aux &&
+                layout17.pin_workers,
+            "17 workers take 1,2,6-20 and aux takes 21,22");
+    const auto layout_auto = plan_cpu_layout(ct, {}, {}, 0, true);
+    require(layout_auto.worker_threads == 18 &&
+                layout_auto.worker_cores == std::vector<int>(ct.begin(), ct.end() - 2) &&
+                layout_auto.aux_cpus == std::vector<int>{21, 22},
+            "automatic workers take every core but the two aux cores");
+    const auto layout_off = plan_cpu_layout(ct, {}, {}, 17, false);
+    require(layout_off.worker_cores == expected_17 && layout_off.aux_cpus == std::vector<int>{21, 22} &&
+                !layout_off.pin_aux,
+            "service pinning off keeps the worker layout and leaves aux unpinned");
+    const auto layout_pool = plan_cpu_layout(ct, expected_17, {}, 0, true);
+    require(layout_pool.worker_threads == 17 && layout_pool.worker_cores == expected_17 &&
+                layout_pool.aux_cpus == std::vector<int>{21, 22},
+            "explicit pool cores leave 21,22 for automatic aux");
+    const std::vector<int> aux_21_22 = {21, 22};
+    const auto layout_aux = plan_cpu_layout(ct, {}, aux_21_22, 17, true);
+    require(layout_aux.worker_cores == expected_17 && layout_aux.aux_cpus == std::vector<int>{21, 22},
+            "explicit aux cores keep workers off their cores");
+    // Automatic workers with one aux core: the other 19 cores go to the pool (the shared-core
+    // aux layout used when one core has both allowed logical CPUs for service and handshake).
+    const std::vector<int> aux_22 = {22};
+    const auto layout_shared = plan_cpu_layout(ct, {}, aux_22, 0, true);
+    require(layout_shared.worker_threads == 19 &&
+                layout_shared.worker_cores ==
+                    std::vector<int>(ct.begin(), ct.end() - 1) &&
+                layout_shared.aux_cpus == std::vector<int>{22},
+            "one aux core leaves the other 19 cores to automatic workers");
+    require(parse_service_cpus("").automatic && parse_service_cpus("").pin &&
+                parse_service_cpus("auto").automatic && !parse_service_cpus("off").pin &&
+                !parse_service_cpus("none").pin,
+            "service CPU keyword parsing");
+    require(parse_service_cpus("21,22").cpus == std::vector<int>{21, 22} &&
+                !parse_service_cpus("21,22").automatic,
+            "explicit service CPU list parsing");
+    // The service-aware pool constructor takes worker count separately from the calling thread.
+    const std::vector<int> one_core(cores.end() - 1, cores.end());
+    {
+        CpuSpinPool shaped(1, true, one_core, -1);
+        require(shaped.worker_threads() == 1 && shaped.threads() == 2 && !shaped.pinned(),
+                "a service-unpinned shaped pool has one worker and an unpinned caller");
+        std::atomic<int> ran{0};
+        shaped.run(3, [&](std::size_t) { ran.fetch_add(1); });
+        require(ran.load() == 3, "a shaped pool runs every job");
+    }
+#if defined(__linux__)
+    {
+        std::atomic<int> pinned{-1};
+        const int target = cores.front();
+        std::thread probe([&] {
+#ifdef __linux__
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            const bool ok = pin_thread_to_cpu(target) &&
+                            sched_getaffinity(0, sizeof(set), &set) == 0;
+            int found = -1;
+            if (ok) {
+                for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+                    if (CPU_ISSET(cpu, &set)) {
+                        found = found < 0 ? cpu : -2;
+                    }
+                }
+            }
+            pinned.store(found);
+#endif
+        });
+        probe.join();
+        require(pinned.load() == target, "pin_thread_to_cpu pins the thread to one CPU");
+    }
+#endif
 }
 
 // Row tasks cover every row of every part once, stay in their part, start at a multiple of the
@@ -540,6 +860,172 @@ void rows() {
         }
     }
     require(row_tasks({}, 8, 16).empty(), "no rows, no tasks");
+    // A larger tasks-per-thread target (Mistral 5 passes 16) still covers each row once and lands
+    // near its target; a non-positive or NaN target falls back to the default of three.
+    for (const std::uint32_t threads : {1U, 4U, 15U}) {
+        std::vector<RowPart> parts(10, {768, 1.0});
+        for (const double target : {16.0, 3.0, 0.0}) {
+            const auto tasks = row_tasks(parts, threads, 16, target);
+            std::vector<std::vector<int>> covered(parts.size());
+            for (std::size_t p = 0; p < parts.size(); ++p) {
+                covered[p].assign(std::size_t(parts[p].rows), 0);
+            }
+            for (const auto& task : tasks) {
+                require(task.part < parts.size() && task.begin % 16 == 0 &&
+                            task.begin < task.end && task.end <= parts[task.part].rows,
+                        "custom target task bounds");
+                for (int r = task.begin; r < task.end; ++r) {
+                    ++covered[task.part][std::size_t(r)];
+                }
+            }
+            for (const auto& part : covered) {
+                for (const int count : part) {
+                    require(count == 1, "custom target every row once");
+                }
+            }
+            if (threads >= 4) {
+                const double per_thread = double(tasks.size()) / double(threads);
+                const double want       = target > 0.0 ? target : 3.0;
+                require(per_thread >= want * 0.5 && per_thread <= want * 1.5 + 2.0,
+                        "custom target task count near its target: " + std::to_string(tasks.size()));
+            }
+        }
+    }
+}
+
+void lookahead_history() {
+    ExpertLookaheadHistory h;
+    require(h.next(4) == -1, "empty history predicts nothing");
+    for (int l = 0; l < 4; ++l) { h.push(l); }
+    require(h.next(4) == -1, "first pass has no follower for its last layer");
+    h.push(0);
+    require(h.next(4) == 1, "the layer that followed 0 last time is predicted");
+    h.push(1);
+    require(h.next(4) == 2, "the layer that followed 1 last time is predicted");
+    h.push(2);
+    require(h.next(4) == 3, "the layer that followed 2 last time is predicted");
+    h.push(3);
+    require(h.next(4) == 0, "the pair (2, 3) predicts the next pass's first layer");
+
+    ExpertLookaheadHistory mtp;
+    for (int round = 0; round < 2; ++round) {
+        for (int l = 0; l < 28; ++l) { mtp.push(l); }
+        mtp.push(28);
+        if (round == 1) { require(mtp.next(29) == 28, "first draft step predicts the second"); }
+        mtp.push(28);
+        if (round == 1) {
+            require(mtp.next(29) == 0, "second draft step predicts the next pass's first layer");
+        }
+    }
+
+    ExpertLookaheadHistory out;
+    out.push(0);
+    out.push(1);
+    out.push(0);
+    require(out.next(1) == -1, "a predicted layer outside the layer count is ignored");
+    require(out.next(2) == 1, "the same history predicts a layer that exists");
+
+    ExpertLookaheadHistory cap;
+    for (std::size_t i = 0; i < ExpertLookaheadHistory::kMost + 50; ++i) {
+        cap.push(std::int32_t(i % 3));
+    }
+    require(cap.entries().size() == ExpertLookaheadHistory::kMost, "history keeps its bound");
+}
+
+void lookahead_budget() {
+    ExpertLookaheadBudget b;
+    b.configure(16, true);
+    require(b.limit() == 4, "a new adaptive budget starts at min(slots, 4)");
+    b.observe(4, 4);
+    require(b.limit() == 6, "all used on a full cap grows by half");
+    b.observe(6, 6);
+    require(b.limit() == 9, "growth rounds up by half the cap");
+    b.observe(9, 9);
+    require(b.limit() == 13, "growth continues toward slots");
+    b.observe(13, 13);
+    require(b.limit() == 16, "growth stops at the ring's slots");
+    b.observe(16, 8);
+    require(b.limit() == 8, "half used holds at copied/2");
+    b.observe(8, 4);
+    require(b.limit() == 4, "half used halves again");
+    b.observe(4, 2);
+    require(b.limit() == 2, "half used on four copies holds two");
+    b.observe(2, 1);
+    require(b.limit() == 1, "half used on two copies holds one");
+    b.observe(1, 1);
+    require(b.limit() == 2, "a used copy grows again");
+
+    ExpertLookaheadBudget low;
+    low.configure(16, true);
+    require(low.limit() == 4, "low starts at four");
+    low.observe(4, 0);
+    require(low.limit() == 1, "four copied, none used shrinks to one, never closes");
+    low.observe(1, 0);
+    require(low.limit() == 1, "the cap stays at one while predictions miss");
+    low.observe(1, 1);
+    require(low.limit() == 2, "a used single-expert batch grows again");
+
+    ExpertLookaheadBudget shrink;
+    shrink.configure(16, true);
+    shrink.observe(4, 4);
+    shrink.observe(6, 6);
+    require(shrink.limit() == 9, "shrink grows to nine");
+    shrink.observe(9, 3);
+    require(shrink.limit() == 2, "under half used on nine copies shrinks to a quarter");
+    shrink.observe(2, 0);
+    require(shrink.limit() == 1, "two copied, none used stays at one");
+
+    ExpertLookaheadBudget fixed;
+    fixed.configure(16, false);
+    require(fixed.limit() == 16, "adaptation off keeps the fixed cap");
+    for (int i = 0; i < 5; ++i) { fixed.observe(8, 0); }
+    require(fixed.limit() == 16, "adaptation off ignores poor batches");
+    fixed.configure(4, false);
+    require(fixed.limit() == 4, "adaptation off follows the configured slots");
+}
+
+void smt_layout() {
+#ifdef __linux__
+    const char* const old = std::getenv("NINFER_EXPERT_CPU_SMT");
+    const bool had        = old != nullptr;
+    const std::string saved = had ? old : "";
+    const auto restore = [&] {
+        if (had) { setenv("NINFER_EXPERT_CPU_SMT", saved.c_str(), 1); }
+        else { unsetenv("NINFER_EXPERT_CPU_SMT"); }
+    };
+    setenv("NINFER_EXPERT_CPU_SMT", "1", 1);
+    try {
+        const auto cpus = configured_worker_cpus();
+        require(!cpus.empty(), "SMT worker CPUs are listed");
+        for (std::size_t i = 1; i < cpus.size(); ++i) {
+            require(cpus[i - 1] < cpus[i], "SMT worker CPUs are sorted and unique");
+        }
+        const auto layout = configured_cpu_layout({});
+        require(layout.worker_threads > 0 &&
+                    layout.worker_threads == layout.worker_cores.size(),
+                "SMT layout worker count matches its cores");
+        for (std::size_t i = 0; i < layout.worker_cores.size(); ++i) {
+            require(std::find(layout.worker_cores.begin(), layout.worker_cores.end(),
+                              layout.worker_cores[i]) ==
+                        layout.worker_cores.begin() + std::ptrdiff_t(i),
+                    "SMT layout worker CPUs are unique");
+        }
+        const auto one = configured_cpu_layout({std::to_string(cpus.front()), 0, ""});
+        require(!one.worker_cores.empty() && one.worker_threads == one.worker_cores.size(),
+                "SMT explicit pool core expands to its allowed logical CPUs");
+        const auto off = configured_cpu_layout({"", 0, "off"});
+        require(off.pin_aux == false && !off.worker_cores.empty(),
+                "SMT layout keeps aux pinning off when asked");
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+    setenv("NINFER_EXPERT_CPU_SMT", "0", 1);
+    const auto cpus_off = configured_worker_cpus();
+    require(cpus_off == configured_core_cpus(), "SMT off returns the one-per-core CPUs");
+    restore();
+#endif
 }
 
 } // namespace
@@ -551,9 +1037,15 @@ int main() {
         tier_matches_whole_sort(1.0F);
         tier_matches_whole_sort(1.5F);
         tier_settle();
+        tier_prompt_accumulates();
+        tier_mistral5_long_prompt();
+        tier_prompt_blend();
         split();
         pool();
+        lookahead_history();
+        lookahead_budget();
         rows();
+        smt_layout();
         std::cout << "PASS expert tier, split and pool\n";
         return 0;
     } catch (const std::exception& error) {

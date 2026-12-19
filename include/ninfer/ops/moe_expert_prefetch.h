@@ -77,6 +77,9 @@ void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream,
  * 181.8-182.6 and 181.8-182.5). No card between 6 and 72 MiB has run it.
  */
 inline constexpr std::int64_t kWeightReadAheadMinCache = std::int64_t{16} << 20;
+// NINFER_READ_AHEAD_MIB (a nonnegative integer) caps the budget at that many MiB (0 turns the
+// launches off); unset or unparsable keeps the L2 size. NINFER_READ_AHEAD_GRID_SHARE (1 to 64)
+// sets the multiprocessors a read-ahead block serves, default 4; unset keeps 4.
 [[nodiscard]] std::int64_t weight_read_ahead_budget(int device);
 
 /**

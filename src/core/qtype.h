@@ -74,6 +74,8 @@ enum class QType : std::uint16_t {
     // exponent bits are stored there (bits 9-15) with the value's index (bits 0-8).
     BF16_C12_G256 = 36,
     BF16_C12_G320 = 37,
+    // Symmetric INT8 codes in [-127, 127] with one binary16 scale per 128 columns (RowSplit).
+    Q8_G128_FP16 = 38,
 };
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {

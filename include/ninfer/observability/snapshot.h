@@ -228,6 +228,7 @@ struct RuntimeStats {
     std::uint64_t engine_recoveries = 0;
     NgramTableStats ngram_table;
     ExpertResidencyStats experts;
+    PhaseTimingStats phase_timing;
 };
 
 enum class ContextCostPresetSource : std::uint8_t {

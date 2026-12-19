@@ -17,9 +17,11 @@
 // 1.43, 2.42, 4.82 and 12.77 us for a run of 1 to 50 empty jobs; with every claim counting on one
 // shared line, 1.09, 1.91, 3.38, 7.67 and 14.63 us.
 //
-// row_tasks() cuts a phase's rows into about three tasks per thread of about equal work, as
-// Strata's pool does: with fixed 64-row tasks one Flash-Next expert's 640 gate rows were ten
-// tasks, so a call of one or two CPU experts left most of a 15-thread pool idle.
+// row_tasks() cuts a phase's rows into about `tasks_per_thread` tasks per thread (three by
+// default, as Strata's pool does) of about equal work: with fixed 64-row tasks one Flash-Next
+// expert's 640 gate rows were ten tasks, so a call of one or two CPU experts left most of a
+// 15-thread pool idle. A higher target leaves less tail waste when one task's time is a large
+// share of a phase, at the cost of a few more claims; Mistral 5's CPU experts pass 16.
 //
 // The expert products read stored weights at memory speed, which one thread per physical core
 // saturates: an SMT sibling shares its core's loads. The workers are pinned one to a physical core
@@ -45,6 +47,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -71,8 +74,76 @@ struct CpuCore {
 // processor the performance cores first, then the efficiency cores.
 [[nodiscard]] std::vector<int> physical_core_cpus();
 
+// One allowed logical CPU of each physical core named by `requested` (a CPU list such as
+// "0-7,16" or the CPUs of a libnuma list), in the requested order and never outside the process
+// affinity mask: a requested CPU the mask excludes selects an allowed sibling of its core when
+// there is one, and is ignored otherwise. Duplicate cores in the request count once. Empty when no
+// requested CPU's core is allowed.
+[[nodiscard]] std::vector<int> core_cpus_for(std::span<const int> requested);
+
+// The core CPUs a pool pins to: NINFER_EXPERT_CPU_CORES (a CPU list) restricted to the process
+// affinity mask when that variable is set and selects a core, else physical_core_cpus().
+[[nodiscard]] std::vector<int> configured_core_cpus();
+
+// The logical CPUs a CPU expert worker pool may fill: configured_core_cpus() normally; with
+// NINFER_EXPERT_CPU_SMT=1, every allowed hardware thread of those cores (both SMT siblings),
+// sorted, for opt-in benchmarks or two workers per physical core.
+[[nodiscard]] std::vector<int> configured_worker_cpus();
+
 // The CPU numbers of a kernel list, as in "0-7,16".
 [[nodiscard]] std::vector<int> parse_cpu_list(const std::string& list);
+
+// The hot runtime threads beside a CPU expert pool (the host expert service/copy feeder, the
+// engine/sequence worker that drives the GPU and spins on the host handshake, ...). A selection
+// is automatic (the pool layout reserves physical cores for them), an explicit CPU list, or off
+// (they keep the process affinity mask). "auto" is the default, "off"/"none" disables pinning.
+struct ServiceCpuSelection {
+    bool pin             = true;
+    bool automatic       = true;
+    std::vector<int> cpus; // explicit logical CPUs to pin to (empty when automatic)
+};
+[[nodiscard]] ServiceCpuSelection parse_service_cpus(std::string_view text);
+
+// Where one CPU expert pool and the hot runtime threads beside it run. `worker_cores` holds one
+// allowed logical CPU per worker thread; `aux_cpus` the logical CPUs for the hot runtime threads
+// (index 0: host expert service/copy feeder, 1: GPU handshake/sequence worker; further threads
+// cycle through the list). `pin_aux` is false when --expert-service-cpus off leaves them unpinned;
+// the layout still reserves their default cores so workers stay placed the same either way.
+struct CpuLayout {
+    std::vector<int> worker_cores;
+    std::vector<int> aux_cpus;
+    std::uint32_t worker_threads = 0;
+    bool pin_workers             = true;
+    bool pin_aux                 = true;
+};
+
+// Plans a layout over `cores` physical-core CPUs (one representative per core, allowed by the
+// process). `pool_cores` empty selects automatically; `aux_cores` empty chooses up to two cores
+// not used by the workers (the last two cores when the pool is automatic; from the end of the
+// cores the pool does not use when it is explicit). When more cores are available than requested
+// workers, the lowest cores are left spare: on the test host cpuset (0,1,2,6-22) 17 workers occupy
+// 1,2,6-20, leaving 0 spare and 21,22 to the service and handshake threads. configured_cpu_layout
+// with automatic workers, automatic aux and SMT workers off instead reserves the two allowed
+// logical CPUs of one core for both aux threads when the process may use a sibling pair, leaving
+// the other 19 cores to the workers (NINFER_EXPERT_AUX_SHARED_CORE=0 restores the two-core auto
+// choice; with SMT workers on the layout stays two cores with one worker thread on each).
+[[nodiscard]] CpuLayout plan_cpu_layout(std::span<const int> cores,
+                                        std::span<const int> pool_cores,
+                                        std::span<const int> aux_cores,
+                                        std::uint32_t requested_workers, bool pin_aux);
+
+// The configured layout for the CLI strings `--expert-cpu-cores` and `--expert-service-cpus`
+// (empty: NINFER_EXPERT_CPU_CORES / NINFER_EXPERT_SERVICE_CPUS, then automatic) and the requested
+// worker count (0: automatic). Validates explicit CPU lists against the process affinity mask.
+struct CpuLayoutRequest {
+    std::string pool_cores;
+    std::uint32_t workers = 0;
+    std::string service_cpus;
+};
+[[nodiscard]] CpuLayout configured_cpu_layout(const CpuLayoutRequest& request);
+
+// Pins the calling thread to `cpu` when it lies in the process affinity mask; false on failure.
+[[nodiscard]] bool pin_thread_to_cpu(int cpu) noexcept;
 
 // The default thread count of a CPU expert pool, the calling thread included, at least one: one per
 // physical core, as many of them as the process's share of the CPUs it is allowed covers under a
@@ -99,15 +170,23 @@ struct RowTask {
     int begin = 0, end = 0;
 };
 
-// The parts' rows as about three tasks per thread of about equal work; a task stays in its part
-// and starts at a multiple of `quantum` rows.
+// The parts' rows as about `tasks_per_thread` tasks per thread of about equal work; a task stays
+// in its part and starts at a multiple of `quantum` rows.
 [[nodiscard]] std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads,
-                                             int quantum);
+                                             int quantum, double tasks_per_thread = 3.0);
 
 class CpuSpinPool {
 public:
-    // `threads` counts the calling thread: threads - 1 workers. `pin`: one physical core each.
-    CpuSpinPool(std::uint32_t threads, bool pin);
+    // `threads` counts the calling thread: threads - 1 workers. `pin`: one physical core each,
+    // from `cores` when given (restricted to the process affinity mask) else
+    // configured_core_cpus(); with pin, threads is clamped to the core CPUs available and no
+    // worker is left unpinned outside them.
+    CpuSpinPool(std::uint32_t threads, bool pin, std::span<const int> cores = {});
+    // A layout from plan_cpu_layout()/configured_cpu_layout(): `worker_threads` workers pinned one
+    // per `worker_cores` when pin, and the calling (service) thread pinned to `caller_cpu` when pin
+    // and caller_cpu >= 0. threads() counts the calling thread plus the workers.
+    CpuSpinPool(std::uint32_t worker_threads, bool pin, std::span<const int> worker_cores,
+                int caller_cpu);
     ~CpuSpinPool();
     CpuSpinPool(const CpuSpinPool&)            = delete;
     CpuSpinPool& operator=(const CpuSpinPool&) = delete;
@@ -116,8 +195,17 @@ public:
         return std::uint32_t(workers_.size()) + 1;
     }
 
+    // Worker threads only (the calling thread is the service thread and not counted here).
+    [[nodiscard]] std::uint32_t worker_threads() const noexcept {
+        return std::uint32_t(workers_.size());
+    }
+
+    [[nodiscard]] bool workers_pinned() const noexcept {
+        return pinned_workers_ == workers_.size();
+    }
+
     [[nodiscard]] bool pinned() const noexcept {
-        return caller_pinned_ && pinned_workers_ == workers_.size();
+        return caller_pinned_ && workers_pinned();
     }
 
     // When the latest run()'s last job ended (steady clock), on whichever thread ran it; stamped

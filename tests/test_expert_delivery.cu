@@ -1143,6 +1143,478 @@ int lent_banks(DeviceContext& device, bool disk, const std::filesystem::path& pa
     return ok ? 0 : 1;
 }
 
+// Router lookahead on narrow passes: four layers of seven experts each (twenty-eight distinct,
+// sixteen experts in all) with one bank (fifteen lent slots after two passes) and no cache, each
+// layer always routing the same seven experts ((layer * 4 + i) % 16), so passes evict one another's
+// experts. Once the call history predicts the next layer, its staged copies serve the next pass's
+// misses device-to-device. Every pair still reads its expert's signature bytes; with lookahead on
+// experts are staged and used, with 0 none are.
+int lookahead_prefetch(DeviceContext& device, const std::filesystem::path& path) {
+    int failures = 0;
+    constexpr int kPasses = 4, kRoute = 7;
+    for (const std::uint32_t staged : {0U, 8U}) {
+        Fixture fixture(false, path);
+        ExpertDeliveryOptions options;
+        options.copy_kernel       = copy_kernel;
+        options.pair_capacity     = kPairs;
+        options.cache_bytes       = 0;
+        options.banks             = 1;
+        options.lookahead_experts = staged;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+        failures_dev.fill();
+        visited.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        for (int pass = 0; pass < kPasses; ++pass) {
+            for (int l = 0; l < kLayers; ++l) {
+                for (int p = 0; p < kPairs; ++p) { routes[std::size_t(p)] = (l * 4 + p % kRoute) % kExperts; }
+                ids.copy_from_host(routes.data(), ids.bytes);
+                const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+                const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        delivery.drain();
+        unsigned long long bad = 0, count = 0;
+        failures_dev.copy_to_host(&bad, 8);
+        visited.copy_to_host(&count, 8);
+        const auto stats = delivery.stats();
+        const bool bytes_ok = !bad && count == std::uint64_t(kPasses) * kLayers * kPairs;
+        const bool look_ok =
+            staged == 0 ? stats.lookahead_experts == 0 && stats.lookahead_used == 0 &&
+                              stats.lookahead_bytes == 0 && stats.lookahead_device_bytes == 0
+                        : stats.lookahead_experts > 0 && stats.lookahead_used > 0 &&
+                              stats.lookahead_bytes > 0 && stats.lookahead_device_bytes > 0 &&
+                              delivery.memory().lookahead_bytes > 0;
+        const bool ok = bytes_ok && look_ok;
+        std::printf("%s lookahead staged=%u bad=%llu pairs=%llu staged_experts=%llu used=%llu "
+                    "ahead=%llu dev=%llu bytes=%llu %s\n",
+                    disk_label(false), staged, bad, count,
+                    (unsigned long long)stats.lookahead_experts,
+                    (unsigned long long)stats.lookahead_used,
+                    (unsigned long long)stats.lookahead_bytes,
+                    (unsigned long long)stats.lookahead_device_bytes,
+                    (unsigned long long)delivery.memory().lookahead_bytes, ok ? "PASS" : "FAIL");
+        if (!ok) { ++failures; }
+    }
+    return failures;
+}
+
+// Direct lookahead: a routed staged miss points the table at the staging slot (narrow splits
+// count it as a hit) instead of copying staging to the slot before prepared. With no cache the
+// call reads the staging bytes directly and no device copy is made; with a small cache a reserved
+// cache slot is promoted on the rounds stream while the call computes. Every pair still reads its
+// expert's signature bytes.
+int lookahead_direct(DeviceContext& device, const std::filesystem::path& path) {
+    int failures = 0;
+    constexpr int kPasses = 4, kRoute = 7;
+    for (const std::uint64_t cache_bytes : {0ULL, 4ULL << 20}) {
+        Fixture fixture(false, path);
+        ExpertDeliveryOptions options;
+        options.copy_kernel        = copy_kernel;
+        options.pair_capacity      = kPairs;
+        options.cache_bytes        = cache_bytes;
+        options.banks              = 1;
+        options.lookahead_experts  = 8;
+        options.lookahead_adaptive = false;
+        options.lookahead_direct   = true;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+        failures_dev.fill();
+        visited.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        for (int pass = 0; pass < kPasses; ++pass) {
+            // With a cache, pass 0 fills the small pool with route set A and later passes route
+            // the disjoint set B: B is a staged miss on pass 2 while an earlier A expert is the
+            // colder eviction victim, so the direct path admits and promotes it on the rounds
+            // stream. With no cache the same route set every pass exercises the table-only path.
+            const int shift = cache_bytes != 0 && pass != 0 ? 8 : 0;
+            for (int l = 0; l < kLayers; ++l) {
+                for (int p = 0; p < kPairs; ++p) {
+                    routes[std::size_t(p)] = (shift + l * 4 + p % kRoute) % kExperts;
+                }
+                ids.copy_from_host(routes.data(), ids.bytes);
+                const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+                const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        delivery.drain();
+        unsigned long long bad = 0, count = 0;
+        failures_dev.copy_to_host(&bad, 8);
+        visited.copy_to_host(&count, 8);
+        const auto stats = delivery.stats();
+        const bool bytes_ok = !bad && count == std::uint64_t(kPasses) * kLayers * kPairs;
+        const bool direct_ok = cache_bytes != 0
+            ? stats.lookahead_used > 0 && stats.lookahead_device_bytes > 0
+            : stats.lookahead_used > 0 && stats.lookahead_device_bytes == 0 &&
+                  stats.lookahead_experts > 0;
+        const bool ok = bytes_ok && direct_ok;
+        std::printf("%s lookahead direct cache=%llu bad=%llu pairs=%llu staged=%llu used=%llu "
+                    "dev=%llu %s\n",
+                    disk_label(false), (unsigned long long)cache_bytes, bad, count,
+                    (unsigned long long)stats.lookahead_experts,
+                    (unsigned long long)stats.lookahead_used,
+                    (unsigned long long)stats.lookahead_device_bytes, ok ? "PASS" : "FAIL");
+        if (!ok) { ++failures; }
+    }
+    return failures;
+}
+
+// Direct lookahead under a captured CUDA Graph: four layers with seven fixed experts (no cache,
+// one bank lent after two passes, lookahead 8, direct staging on) are primed, captured once and
+// replayed three times. The service thread predicts, stages, points each narrow table at staging
+// and clears/reuses staged entries across calls while the replayed graph reads them; every pair
+// still sees its signature bytes and lookahead usage rises.
+int lookahead_direct_graph(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int kRoute = 7;
+    Fixture fixture(false, path);
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.cache_bytes       = 0;
+    options.banks             = 1;
+    options.lookahead_experts = 8;
+    options.lookahead_direct  = true;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+    failures_dev.fill();
+    visited.fill();
+    std::vector<std::int32_t> routes(kPairs);
+    for (int p = 0; p < kPairs; ++p) { routes[std::size_t(p)] = p % kRoute; }
+    ids.copy_from_host(routes.data(), ids.bytes);
+    const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+    const auto pass = [&] {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    pass();
+    delivery.drain();
+    delivery.prime(nullptr);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass();
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    int replays = 0;
+    for (int i = 0; i < 3; ++i) {
+        CUDA_CHECK(cudaGraphLaunch(executable, device.stream));
+        delivery.drain();
+        ++replays;
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    unsigned long long bad = 0, count = 0;
+    failures_dev.copy_to_host(&bad, 8);
+    visited.copy_to_host(&count, 8);
+    const bool ok = !bad && count == std::uint64_t(replays + 1) * kLayers * kPairs &&
+                    delivery.stats().lookahead_experts > 0 &&
+                    delivery.stats().lookahead_used > 0 &&
+                    delivery.stats().lookahead_device_bytes == 0;
+    std::printf("%s lookahead direct graph replays=%d bad=%llu pairs=%llu staged=%llu used=%llu "
+                "dev=%llu %s\n",
+                disk_label(false), replays, bad, count,
+                (unsigned long long)delivery.stats().lookahead_experts,
+                (unsigned long long)delivery.stats().lookahead_used,
+                (unsigned long long)delivery.stats().lookahead_device_bytes, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// Lookahead staging and the CPU share: with every miss on the CPU pool (`share=1.0`), an expert
+// already staged for the GPU is skipped from the CPU's list, so the other misses take the CPU and
+// the staged expert is served by the D2D slot/lent/bank path. Every pair still reads its expert's
+// signature bytes (the CPU's through PairEcho, the GPU's through the tables), the partition holds,
+// and every routed miss is either CPU-computed or served from staging.
+int lookahead_cpu_skip(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int kPasses = 4, kRoute = 7;
+    Fixture fixture(false, path);
+    PairEcho echo;
+    ExpertDeliveryOptions options;
+    options.copy_kernel        = copy_kernel;
+    options.pair_capacity      = kPairs;
+    options.cache_bytes        = 0;
+    options.banks              = 1;
+    options.lookahead_experts  = 8;
+    options.cpu.products       = &echo;
+    options.cpu.input_bytes    = kPairs * 4;
+    options.cpu.product_bytes  = kPairs * 4;
+    options.cpu.share          = 1.0;
+    options.cpu.threads        = 2;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8), cpu_pairs(8);
+    failures_dev.fill();
+    visited.fill();
+    cpu_pairs.fill();
+    std::vector<std::int32_t> routes(kPairs);
+    for (int pass = 0; pass < kPasses; ++pass) {
+        for (int l = 0; l < kLayers; ++l) {
+            for (int p = 0; p < kPairs; ++p) {
+                routes[std::size_t(p)] = (l * 4 + p % kRoute) % kExperts;
+            }
+            ids.copy_from_host(routes.data(), ids.bytes);
+            const auto* id = static_cast<const std::int32_t*>(ids.p);
+            const ExpertDelivery::Input input{id, kPairs * 4};
+            const auto call = delivery.begin(l, id, kPairs, device.stream, {&input, 1});
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            listed<<<1, 256, 0, device.stream>>>(
+                call.missing_ids, kPairs, call.missing_experts,
+                static_cast<unsigned long long*>(failures_dev.p));
+            partition<<<kPairs / 256, 256, 0, device.stream>>>(
+                id, call.cached_ids, call.missing_ids,
+                static_cast<const std::int32_t*>(call.products), call.cpu, kPairs,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(cpu_pairs.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    delivery.drain();
+    unsigned long long bad = 0, count = 0, computed = 0;
+    failures_dev.copy_to_host(&bad, 8);
+    visited.copy_to_host(&count, 8);
+    cpu_pairs.copy_to_host(&computed, 8);
+    const auto stats = delivery.stats();
+    const bool bytes_ok = !bad && !echo.bad &&
+                          count == std::uint64_t(kPasses) * kLayers * kPairs &&
+                          computed == stats.cpu_pairs && echo.calls != 0;
+    const bool skip_ok = stats.lookahead_used > 0 && stats.cpu_experts > 0 &&
+                         stats.misses == stats.cpu_experts + stats.lookahead_used;
+    const bool ok = bytes_ok && skip_ok;
+    std::printf("%s lookahead cpu skip bad=%llu pairs=%llu cpu_experts=%llu cpu_pairs=%llu "
+                "staged_experts=%llu used=%llu misses=%llu %s\n",
+                disk_label(false), bad, count, (unsigned long long)stats.cpu_experts,
+                (unsigned long long)stats.cpu_pairs,
+                (unsigned long long)stats.lookahead_experts,
+                (unsigned long long)stats.lookahead_used,
+                (unsigned long long)stats.misses, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// Lookahead staging under a captured CUDA Graph: a pass of four layers (seven fixed experts each,
+// one bank lent after two passes, no cache, lookahead 8) is captured once, then replayed three
+// times after prime. Every replay's table entries serve each pair's signature bytes; the service
+// thread sees the replayed requests, predicts, stages and serves them D2D, and lookahead usage
+// rises across the replays.
+int lookahead_graph(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int kRoute = 7;
+    Fixture fixture(false, path);
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.cache_bytes       = 0;
+    options.banks             = 1;
+    options.lookahead_experts = 8;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+    failures_dev.fill();
+    visited.fill();
+    std::vector<std::int32_t> routes(kPairs);
+    for (int p = 0; p < kPairs; ++p) { routes[std::size_t(p)] = p % kRoute; }
+    ids.copy_from_host(routes.data(), ids.bytes);
+    const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+    const auto pass = [&] {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    pass();
+    delivery.drain();
+    delivery.prime(nullptr);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass();
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    int replays = 0;
+    for (int i = 0; i < 3; ++i) {
+        CUDA_CHECK(cudaGraphLaunch(executable, device.stream));
+        delivery.drain();
+        ++replays;
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    unsigned long long bad = 0, count = 0;
+    failures_dev.copy_to_host(&bad, 8);
+    visited.copy_to_host(&count, 8);
+    const auto stats = delivery.stats();
+    const bool ok = !bad && count == std::uint64_t(replays + 1) * kLayers * kPairs &&
+                    stats.lookahead_experts > 0 && stats.lookahead_used > 0;
+    std::printf("%s lookahead graph replays=%d bad=%llu pairs=%llu staged_experts=%llu used=%llu %s\n",
+                disk_label(false), replays, bad, count,
+                (unsigned long long)stats.lookahead_experts,
+                (unsigned long long)stats.lookahead_used, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// Adaptive lookahead cap on a moving target: each pass shifts every layer's seven-expert route set
+// by eight of sixteen (disjoint from its previous pass's set), so the lookahead's predicted experts
+// are never the call's actual routes. Every call's bytes still match their signatures; usage stays
+// zero while the budget shrinks and closes, so a later pass copies nothing at all.
+int lookahead_adaptive_close(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int kPasses = 5, kRoute = 7;
+    Fixture fixture(false, path);
+    ExpertDeliveryOptions options;
+    options.copy_kernel       = copy_kernel;
+    options.pair_capacity     = kPairs;
+    options.cache_bytes       = 0;
+    options.banks             = 1;
+    options.lookahead_experts = 8;
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+    failures_dev.fill();
+    visited.fill();
+    std::vector<std::int32_t> routes(kPairs);
+    ExpertDeliveryStats before_last;
+    for (int pass = 0; pass < kPasses; ++pass) {
+        if (pass == kPasses - 1) { before_last = delivery.stats(); }
+        for (int l = 0; l < kLayers; ++l) {
+            for (int p = 0; p < kPairs; ++p) {
+                routes[std::size_t(p)] = (pass * 8 + l * 4 + p % kRoute) % kExperts;
+            }
+            ids.copy_from_host(routes.data(), ids.bytes);
+            const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+            const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures_dev.p),
+                static_cast<unsigned long long*>(visited.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+    }
+    delivery.drain();
+    unsigned long long bad = 0, count = 0;
+    failures_dev.copy_to_host(&bad, 8);
+    visited.copy_to_host(&count, 8);
+    const auto stats  = delivery.stats();
+    const auto copied_last = stats.lookahead_experts - before_last.lookahead_experts;
+    const bool bytes_ok = !bad && count == std::uint64_t(kPasses) * kLayers * kPairs;
+    const bool cap_ok   = stats.lookahead_used == 0 && stats.lookahead_experts > 0 &&
+                          stats.lookahead_experts <= 40 && copied_last == 0;
+    const bool ok = bytes_ok && cap_ok;
+    std::printf("%s lookahead adaptive close bad=%llu pairs=%llu staged_experts=%llu used=%llu "
+                "last_pass_copied=%llu %s\n",
+                disk_label(false), bad, count, (unsigned long long)stats.lookahead_experts,
+                (unsigned long long)stats.lookahead_used, (unsigned long long)copied_last,
+                ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// Previous-call ranking: on alternating passes every layer routes either A={0,1,2} or
+// B={8,9,10}, disjoint sets. At a call whose actual set is A, the layer's last call routed B and
+// its previous call routed A; with a fixed cap of 8 an adaptive-off lookahead stages the previous
+// call's A only when `lookahead_previous` is on, so those staged experts are served (used > 0)
+// instead of being copied from the host; with it off nothing staged matches (used == 0). Every
+// pair's bytes still match their signatures in both runs.
+int lookahead_previous_candidates(DeviceContext& device, const std::filesystem::path& path) {
+    constexpr int kPasses = 5, kRoute = 3;
+    int failures = 0;
+    for (const bool previous : {false, true}) {
+        Fixture fixture(false, path);
+        ExpertDeliveryOptions options;
+        options.copy_kernel       = copy_kernel;
+        options.pair_capacity     = kPairs;
+        options.cache_bytes       = 0;
+        options.banks             = 1;
+        options.lookahead_experts = 8;
+        options.lookahead_adaptive = false;
+        options.lookahead_previous = previous;
+        ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+        DeviceBuffer ids(kPairs * 4), failures_dev(8), visited(8);
+        failures_dev.fill();
+        visited.fill();
+        std::vector<std::int32_t> routes(kPairs);
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int base = (pass & 1) ? 8 : 0;
+            for (int l = 0; l < kLayers; ++l) {
+                for (int p = 0; p < kPairs; ++p) {
+                    routes[std::size_t(p)] = base + p % kRoute;
+                }
+                ids.copy_from_host(routes.data(), ids.bytes);
+                const auto* pairs = static_cast<const std::int32_t*>(ids.p);
+                const auto call = delivery.begin(l, pairs, kPairs, device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.cached_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                delivery.await(device.stream);
+                inspect<<<kPairs, 32, 0, device.stream>>>(
+                    delivery.tables(l), call.missing_ids, kPairs, l,
+                    static_cast<unsigned long long*>(failures_dev.p),
+                    static_cast<unsigned long long*>(visited.p));
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        delivery.drain();
+        unsigned long long bad = 0, count = 0;
+        failures_dev.copy_to_host(&bad, 8);
+        visited.copy_to_host(&count, 8);
+        const auto stats = delivery.stats();
+        const bool bytes_ok = !bad && count == std::uint64_t(kPasses) * kLayers * kPairs;
+        const bool rank_ok = previous ? stats.lookahead_used > 0
+                                      : stats.lookahead_used == 0;
+        const bool ok = bytes_ok && rank_ok;
+        std::printf("%s lookahead previous=%d bad=%llu pairs=%llu staged_experts=%llu used=%llu %s\n",
+                    disk_label(false), int(previous), bad, count,
+                    (unsigned long long)stats.lookahead_experts,
+                    (unsigned long long)stats.lookahead_used, ok ? "PASS" : "FAIL");
+        if (!ok) { ++failures; }
+    }
+    return failures;
+}
+
 // Every pair's expert at its table entry: its first, middle and last byte of blob 0.
 __global__ void sampled(const void* const* table, const std::int32_t* ids, int pairs, int layer,
                         std::uint64_t bytes, unsigned long long* failures) {
@@ -1429,6 +1901,13 @@ int main(int argc, char** argv) {
             disk_reads = {};
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
+            failures += lookahead_prefetch(device, path);
+            failures += lookahead_direct(device, path);
+            failures += lookahead_direct_graph(device, path);
+            failures += lookahead_cpu_skip(device, path);
+            failures += lookahead_graph(device, path);
+            failures += lookahead_adaptive_close(device, path);
+            failures += lookahead_previous_candidates(device, path);
             failures += tier_policy(device);
             failures += slot_pools(device);
             failures += alignment(device);
