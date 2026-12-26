@@ -22,7 +22,8 @@ struct Options {
     bool checkpoints{}, cuda_graphs{};
     // Opt-in experimental Mistral 5 Nano scheduling: retain MTP width 2 for exactly two active
     // decoding requests and run their two-slot MTP2 hot path (batched proposals, one host wait,
-    // pinned pair input). Any third active request keeps the legacy path.
+    // pinned pair input). Any third active request keeps the legacy path; the startup guard
+    // disables the option for one slot and when sequences share their attention caches.
     bool mtp_wide_pairs{};
     bool expert_hot{}; // --expert-placement hot over host/disk experts
     std::uint64_t cuda_graph_allowance_bytes{};

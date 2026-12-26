@@ -224,6 +224,9 @@ struct SequenceCore<Instance>::Request {
     // prompt, and this decoder has already lent its one boosted turn.
     std::uint32_t prefill_boost_steps = 0;
     bool prefill_boost_donated        = false;
+    // A decode round completed while this prompt was the scheduler's next prefill unit, so a
+    // boost never runs ahead of the decoder's first turn after the prompt became active.
+    bool prefill_boost_waited         = false;
     bool penalties             = false;
     bool post_thinking         = false;
     std::uint32_t position     = 0;
@@ -1300,6 +1303,7 @@ struct SequenceCore<Instance>::Impl {
         r.admitted              = Clock::now();
         r.prefill_boost_steps   = 0;
         r.prefill_boost_donated = false;
+        r.prefill_boost_waited  = false;
         hold_context(s, context_grant(r));
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1421,29 +1425,34 @@ struct SequenceCore<Instance>::Impl {
         std::shared_ptr<Request> decoding_ready_request;
         std::size_t active_requests       = 0;
         std::size_t decode_ready_requests = 0;
+        bool decoding                     = false;
+        const bool fairness               = two_slot_prefill_fairness;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
-            ++active_requests;
+            if (fairness) { ++active_requests; }
             if (slot.request->decoding) {
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 if (!slot.request->awaiting_sample || mask_ready(*slot.request)) {
-                    ++decode_ready_requests;
-                    if (!decoding_ready_request) { decoding_ready_request = slot.request; }
+                    decoding = true;
+                    if (fairness) {
+                        ++decode_ready_requests;
+                        if (!decoding_ready_request) { decoding_ready_request = slot.request; }
+                    }
                 }
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
                 prefilling = slot.request;
             }
         }
-        const bool decoding = decode_ready_requests != 0;
         std::uint32_t configured_rounds = 0;
         std::uint32_t prefill_rounds    = 0;
         bool boost                      = false;
         if (prefilling && decoding) {
             const std::uint32_t unit = prefill_step_tokens(*prefilling);
             configured_rounds = decode_rounds_before(unit);
-            boost = configured_rounds > kTwoSlotPrefillDecodeTurn &&
+            boost = fairness && prefilling->prefill_boost_waited &&
+                    configured_rounds > kTwoSlotPrefillDecodeTurn &&
                     two_slot_prefill_boost(
-                        two_slot_prefill_fairness, plain_prompt(*prefilling), active_requests,
+                        fairness, plain_prompt(*prefilling), active_requests,
                         decode_ready_requests,
                         decoding_ready_request &&
                             decoding_ready_request->prefill_boost_donated,
@@ -1465,6 +1474,7 @@ struct SequenceCore<Instance>::Impl {
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
         decode_step();
+        if (fairness && prefilling) { prefilling->prefill_boost_waited = true; }
         return true;
     }
 
@@ -2590,10 +2600,13 @@ struct SequenceCore<Instance>::Impl {
         // Which of the round's proposals came from a context lookup.
         std::vector<std::uint32_t> model_prefix;
         std::size_t decoding = 0, active_requests = 0;
+        if (mtp_wide_pairs) {
+            for (const Slot& slot : slots) {
+                if (slot.request) { ++active_requests; }
+            }
+        }
         for (const Slot& slot : slots) {
-            if (!slot.request) { continue; }
-            ++active_requests;
-            if (slot.request->decoding) { ++decoding; }
+            if (slot.request && slot.request->decoding) { ++decoding; }
         }
         // The drafter's drafts a round, and a context lookup's.
         // Opt-in Mistral 5 Nano wide pairs: exactly two active requests, both decoding, keep

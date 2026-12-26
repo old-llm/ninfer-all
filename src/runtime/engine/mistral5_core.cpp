@@ -287,13 +287,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
             run.prefill_chunk = chunk;
             try {
                 instance->executor = std::make_unique<Executor>(*model, device, run);
-                // The wide pair's extra verification row is fixed device memory. When three or
-                // more sequences share their attention caches, taking it from the shared room
-                // costs concurrent prompts a slot, changing queue order and their first-token
-                // latency. Keep the extra row only when the caches are not shared, or on a
-                // two-slot Engine. The legacy trail keeps the shared room whole.
-                if (run.mtp_wide_pairs && run.sequences > 2 &&
-                    instance->executor->shared_bytes() != 0) {
+                // The wide pair's extra verification rows are fixed device memory. When the
+                // sequences share their attention caches, taking them from the shared room costs
+                // concurrent prompts room, changes queue ordering and their first-token latency.
+                // Keep the extra rows only when the caches are not shared; the legacy trail keeps
+                // the shared room whole. Rebuilding with the legacy trail also recovers the
+                // unshared placement where only the wider trail prevented it.
+                if (run.mtp_wide_pairs && instance->executor->shared_bytes() != 0) {
                     instance->executor.reset();
                     run.mtp_wide_pairs = false;
                     run.trail_rows = verification_rows(

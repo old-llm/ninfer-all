@@ -644,9 +644,9 @@ struct Core {
             proposal_stages = options.mtp_wide_pairs ? kProposalStages : 1;
             drafted = std::make_unique<PinnedHostBuffer>(
                 proposal_stages * std::size_t(options.mtp_tokens) * 2 * sizeof(float));
-            proposal_input = std::make_unique<PinnedHostBuffer>(
-                proposal_stages * (1 + kSpanChunks) * sizeof(std::int32_t));
             if (options.mtp_wide_pairs) {
+                proposal_input = std::make_unique<PinnedHostBuffer>(
+                    proposal_stages * (1 + kSpanChunks) * sizeof(std::int32_t));
                 pair_input = std::make_unique<PinnedHostBuffer>(
                     kPairInputStages * kPairInputInts * sizeof(std::int32_t));
                 for (auto& event : pair_input_used) { event = std::make_unique<Mark>(); }
@@ -2045,9 +2045,32 @@ struct Core {
     }
 
     void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
-        propose_launch(slot, anchor, steps, 0);
+        auto& seq = sequences.at(slot);
+        back(seq, seq.position + std::uint32_t(steps));
+        std::array<int, kSpanChunks> at{};
+        for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
+        auto* ids = static_cast<int*>(draft_ids.p);
+        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(
+            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        for (int j = 0; j < steps; ++j) {
+            if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
+                graphs[slot].draft[j].launch(stream);
+            } else {
+                draft_step(seq, j, at[j] + 1);
+            }
+        }
+        // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
+        // the expert service, whose copies the graphs wait for, could then create no event.
+        auto* token = static_cast<int*>(drafted->data());
+        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        CUDA_CHECK(
+            cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
+                                   cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        propose_collect(steps, 0, result, confidence);
+        std::copy_n(token, steps, result);
+        std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
     }
 
     // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
@@ -2895,7 +2918,8 @@ void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::sp
             p.options.mtp_wide_pairs, p.options.mtp_tokens, p.options.lookup_tokens, slots.size(),
             steps);
         using Run = std::remove_reference_t<decltype(p)>;
-        if (hot && p.proposal_input && p.drafted && p.proposal_stages >= Run::kProposalStages) {
+        if (hot && p.proposal_input && p.drafted && p.proposal_stages >= Run::kProposalStages &&
+            slots.size() <= p.proposal_stages) {
             for (std::size_t i = 0; i < slots.size(); ++i) {
                 p.propose_launch(slots[i], anchors[i], int(steps), i);
             }

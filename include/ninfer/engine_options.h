@@ -103,7 +103,8 @@ struct SpeculativeOptions {
     // Experimental, default off, Mistral 5 Nano only: keep two MTP drafts for each of exactly
     // two active decoding requests (three-token verification rows) and capture the wide
     // pair graph; any third active request or three or more decoding requests keeps the legacy
-    // width, and a one-slot Engine bypasses the option at startup.
+    // width, and a one-slot Engine or one whose sequences share their attention caches bypasses
+    // the option at startup.
     bool mtp_wide_pairs = false;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
