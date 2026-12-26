@@ -1435,21 +1435,25 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         const bool decoding = decode_ready_requests != 0;
-        std::uint32_t prefill_rounds = 0;
-        bool boost                   = false;
+        std::uint32_t configured_rounds = 0;
+        std::uint32_t prefill_rounds    = 0;
+        bool boost                      = false;
         if (prefilling && decoding) {
             const std::uint32_t unit = prefill_step_tokens(*prefilling);
-            prefill_rounds = decode_rounds_before(unit);
-            boost = two_slot_prefill_boost(
-                two_slot_prefill_fairness, plain_prompt(*prefilling), active_requests,
-                decode_ready_requests,
-                decoding_ready_request && decoding_ready_request->prefill_boost_donated,
-                unit, prefilling->prefill_boost_steps);
-            prefill_rounds = two_slot_prefill_decode_rounds(prefill_rounds, boost);
+            configured_rounds = decode_rounds_before(unit);
+            boost = configured_rounds > kTwoSlotPrefillDecodeTurn &&
+                    two_slot_prefill_boost(
+                        two_slot_prefill_fairness, plain_prompt(*prefilling), active_requests,
+                        decode_ready_requests,
+                        decoding_ready_request &&
+                            decoding_ready_request->prefill_boost_donated,
+                        unit, prefilling->prefill_boost_steps);
+            prefill_rounds = two_slot_prefill_decode_rounds(configured_rounds, boost);
         }
         if (prefilling && (!decoding || decode_run >= prefill_rounds)) {
+            const bool boosted_step = boost && decode_run < configured_rounds;
             decode_run = 0;
-            if (boost) {
+            if (boosted_step) {
                 ++prefilling->prefill_boost_steps;
                 decoding_ready_request->prefill_boost_donated = true;
             }
@@ -2585,16 +2589,18 @@ struct SequenceCore<Instance>::Impl {
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
         std::vector<std::uint32_t> model_prefix;
-        std::size_t decoding = 0;
+        std::size_t decoding = 0, active_requests = 0;
         for (const Slot& slot : slots) {
-            if (slot.request && slot.request->decoding) { ++decoding; }
+            if (!slot.request) { continue; }
+            ++active_requests;
+            if (slot.request->decoding) { ++decoding; }
         }
         // The drafter's drafts a round, and a context lookup's.
-        // Opt-in Mistral 5 Nano wide pairs: exactly two active decoders keep two drafts each;
-        // every other active count takes the legacy fast bypass, recomputed each round so
-        // 2->1->2 transitions neither retain nor re-enter stale wide-pair state.
+        // Opt-in Mistral 5 Nano wide pairs: exactly two active requests, both decoding, keep
+        // two drafts each; every other active count takes the legacy fast bypass, recomputed
+        // each round so 2->1->2 transitions neither retain nor re-enter stale wide-pair state.
         const bool wide_pairs = mtp_wide_pairs_round(
-            decoding, mtp_wide_pairs && model_drafts == 2 && lookup_drafts == 0);
+            decoding, mtp_wide_pairs && model_drafts == 2 && lookup_drafts == 0, active_requests);
         const std::uint32_t steps        = round_drafts(decoding, model_drafts, wide_pairs);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;

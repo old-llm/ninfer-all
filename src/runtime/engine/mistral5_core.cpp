@@ -281,11 +281,33 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     std::string unshared;
+    bool wide_pairs_disabled_for_shared = false;
     for (run.share_context = false;; run.share_context = true) {
         for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
             run.prefill_chunk = chunk;
             try {
                 instance->executor = std::make_unique<Executor>(*model, device, run);
+                // The wide pair's extra verification row is fixed device memory. When three or
+                // more sequences share their attention caches, taking it from the shared room
+                // costs concurrent prompts a slot, changing queue order and their first-token
+                // latency. Keep the extra row only when the caches are not shared, or on a
+                // two-slot Engine. The legacy trail keeps the shared room whole.
+                if (run.mtp_wide_pairs && run.sequences > 2 &&
+                    instance->executor->shared_bytes() != 0) {
+                    instance->executor.reset();
+                    run.mtp_wide_pairs = false;
+                    run.trail_rows = verification_rows(
+                        run.sequences, std::max(run.lookup_tokens, run.mtp_tokens), false);
+                    if (!wide_pairs_disabled_for_shared) {
+                        publish_diagnostic(
+                            options.diagnostic_observer, DiagnosticLevel::Info,
+                            "Mistral 5: --mtp-wide-pairs disabled while %u sequences share their "
+                            "attention caches",
+                            run.sequences);
+                        wide_pairs_disabled_for_shared = true;
+                    }
+                    instance->executor = std::make_unique<Executor>(*model, device, run);
+                }
                 break;
             } catch (const DeviceMemoryExhausted& error) {
                 if (chunk > 256) { continue; }

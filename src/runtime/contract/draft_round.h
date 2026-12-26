@@ -42,10 +42,12 @@ constexpr std::uint32_t verification_rows(std::uint32_t slots, std::uint32_t wid
 
 // Per-round wide-pair eligibility. Checked before any option or executor probe and recomputed
 // every round so active-count transitions 2->1->2 take the legacy fast bypass at one active
-// decoder and resume the wide pair at two without carrying stale state.
-[[nodiscard]] constexpr bool mtp_wide_pairs_round(std::size_t decoding,
-                                                  bool configured) noexcept {
-    return configured && decoding == 2;
+// decoder and resume the wide pair at two without carrying stale state. The wide pair is a
+// two-slot path: a third active request, even while still prefilling, shares the device and
+// keeps the legacy width so its prefill turns are not delayed by the pair's wider rounds.
+[[nodiscard]] constexpr bool mtp_wide_pairs_round(std::size_t decoding, bool configured,
+                                                  std::size_t active_requests = 2) noexcept {
+    return configured && decoding == 2 && active_requests == 2;
 }
 
 // The pair graph selected for a two-sequence call in ordered peer slots. Wide pairs require the

@@ -20,8 +20,9 @@ struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
-    // Opt-in experimental Mistral 5 Nano scheduling: retain MTP width 2 for two active decoders
-    // and run their two-slot MTP2 hot path (batched proposals, one host wait, pinned pair input).
+    // Opt-in experimental Mistral 5 Nano scheduling: retain MTP width 2 for exactly two active
+    // decoding requests and run their two-slot MTP2 hot path (batched proposals, one host wait,
+    // pinned pair input). Any third active request keeps the legacy path.
     bool mtp_wide_pairs{};
     bool expert_hot{}; // --expert-placement hot over host/disk experts
     std::uint64_t cuda_graph_allowance_bytes{};
