@@ -910,9 +910,33 @@ struct SequenceCore<Instance>::Impl {
         return Store::identity_of(image.header) == prompt.lora_key;
     }
 
+    // Astra recovery: a Mistral 5 prompt resumed from a prefix frontier that is not on the
+    // prefill-chunk grid runs its chunks out of phase with the prompt's chunking; on CT145 TP2
+    // host experts restoring a 1M prompt from a 700,000-token anchor/image failed with
+    // cudaErrorIllegalAddress (ASTRA-RELEASE-RECOVERY). Keep only chunk-aligned frontiers for
+    // Mistral 5; every previously validated resume position (8,192 / 65,536 / 81,920 / 229,376)
+    // is a multiple of the 8,192-token prefill chunk. Other families are unchanged.
+    [[nodiscard]] std::uint32_t resume_grid() const {
+        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+            if (chunk > 0) { return chunk; }
+            const std::uint32_t step = instance.executor->prompt_step();
+            return step > 0 ? step : MessageCheckpoint::kGrain;
+        }
+        return 1;
+    }
+    [[nodiscard]] bool resume_aligned(std::uint32_t tokens) const {
+        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            const std::uint32_t grid = resume_grid();
+            return grid == 0 || tokens % grid == 0;
+        }
+        return true;
+    }
+
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
-        return store.best([&](const typename Store::Image& image) {
+        return store.best([&](const typename Store::Image& image) -> std::uint32_t {
+            if (!resume_aligned(static_cast<std::uint32_t>(image.tokens.size()))) { return 0; }
             return same_lora(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
         });
     }
@@ -1029,6 +1053,7 @@ struct SequenceCore<Instance>::Impl {
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
                      PrefixReusePath path) {
         if (!store.enabled()) { return; }
+        if (!resume_aligned(static_cast<std::uint32_t>(tokens.size()))) { return; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
         if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
@@ -1263,17 +1288,19 @@ struct SequenceCore<Instance>::Impl {
         if (reuse_prefixes && r.reusable) {
             // The sequence's state serves only a request that runs the scales it ran.
             const bool same              = same_lora(s, r);
-            const std::uint32_t live     = same ? prefix_reuse(slot.fed, slot.media, r) : 0;
-            const std::uint32_t anchored =
+            std::uint32_t live           = same ? prefix_reuse(slot.fed, slot.media, r) : 0;
+            std::uint32_t anchored =
                 same ? prefix_reuse(slot.anchor, slot.anchor_media, r) : 0;
+            if (!resume_aligned(live)) { live = 0; }
+            if (!resume_aligned(anchored)) { anchored = 0; }
             const auto [image, from_store] = find_stored(r);
             // A prompt that departs from what the sequence read after its last prompt (a reply the
             // template renders otherwise, a regenerated one) resumes where it departs, the
             // sequence taken back there, when its rings still hold that position's window: the
             // closure of the last prompt, which the anchor at the default boundary would compute
             // again, and the reply's tokens the prompt keeps.
-            const std::uint32_t departs =
-                live == 0 && same ? departure(slot.fed, slot.media, r) : 0;
+            std::uint32_t departs = live == 0 && same ? departure(slot.fed, slot.media, r) : 0;
+            if (!resume_aligned(departs)) { departs = 0; }
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
                 shorten(slot, departs);
