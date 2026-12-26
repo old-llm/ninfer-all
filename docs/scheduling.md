@@ -102,6 +102,12 @@ over 64: 8 at chunk 512, 16 at 1024; proportionally fewer, at least one, before 
 unit such as a short prompt's), so `--prefill-chunk` sets the worst-case pause every active
 stream sees while a new prompt is ingested, and the decode rounds set how much of the GPU the
 streams keep meanwhile. With strict alternation (`1`) a stream got one token per chunk. The
+opt-in `--two-slot-prefill-fairness` (Mistral 5, Flint and Muse Glimmer) gives a plain prompt's
+next prefill step a bounded prompt-start turn when exactly two requests are active: after one
+decode round instead of the configured share, at most once per prompt and once per decoding
+request, so the second request's first token does not wait behind the first request's whole
+decode-round share and decoding still advances before the step; it moves an existing step
+without changing chunk boundaries or cache frontiers. The
 following measurements predate the decode rounds and used strict alternation: on an RTX 3090
 ingesting a 4,900-token prompt behind four active streams, the largest inter-token gap measured
 1,043 ms at chunk 1024, 515 ms at 512, and 312 ms at 256, against an 82 ms median decode interval;

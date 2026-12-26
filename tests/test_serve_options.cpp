@@ -2291,6 +2291,21 @@ int main() {
                                                         "--concurrent-prefill"}))
                                   .concurrent_prefill,
                           "concurrent prefill must default to on and respect both switches");
+        failures += check(!ninfer::EngineOptions{}.two_slot_prefill_fairness &&
+                              !parse({"ninfer-serve", "model.ninfer"})
+                                   .two_slot_prefill_fairness &&
+                              parse({"ninfer-serve", "model.ninfer",
+                                     "--two-slot-prefill-fairness"})
+                                  .two_slot_prefill_fairness &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                         "--two-slot-prefill-fairness"}))
+                                  .two_slot_prefill_fairness &&
+                              !parse({"ninfer-serve", "model.ninfer",
+                                      "--two-slot-prefill-fairness",
+                                      "--no-two-slot-prefill-fairness"})
+                                   .two_slot_prefill_fairness,
+                          "--two-slot-prefill-fairness was not an off-by-default switch "
+                          "reaching EngineOptions");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--recover-invariant-failures"})
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,

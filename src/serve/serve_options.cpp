@@ -245,6 +245,12 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "  --two-slot-prefill-fairness   experimental, default off: when exactly two\n"
+           "                                requests are active, let one plain prompt's\n"
+           "                                next prefill step run after one decode round\n"
+           "                                instead of the chunk/64 share; at most one\n"
+           "                                boosted step per prompt and per decoding\n"
+           "                                request; Mistral 5, Flint and Muse Glimmer\n"
            "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
            "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
@@ -655,7 +661,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                only: keep both MTP drafts for each of exactly\n"
            "                                two concurrent decoding requests and use a\n"
            "                                wide pair verification graph; requires --spec\n"
-           "                                mtp --draft-tokens 2\n"
+           "                                mtp --draft-tokens 2 and at least two slots\n"
            "  --mtp-attention-window auto|N the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
            "                                whole history; verification is unchanged; 0\n"
@@ -1094,6 +1100,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             if (options.decode_rounds_per_prefill > 4096) {
                 throw std::invalid_argument("--decode-rounds-per-prefill must be in [0,4096]");
             }
+            continue;
+        }
+        if (product::switch_option(arg, "two-slot-prefill-fairness",
+                                   [&](bool on) { options.two_slot_prefill_fairness = on; })) {
             continue;
         }
         if (arg == "--peer-prefill-span-chunks") {

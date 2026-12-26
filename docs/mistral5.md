@@ -249,7 +249,11 @@ against 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them w
 BF16 matrix. A verification keeps the recurrent state after each token, so a round that rejects
 drafts continues from the last accepted one without another pass. The startup log gives the size
 of the verification trail. All slots share it. One decoding request can use the full draft width,
-two or three use at most one draft each, and four or more decode without drafts. With seven lookup
+two or three use at most one draft each, and four or more decode without drafts. The explicit
+`--mtp-wide-pairs` option (`--spec mtp --draft-tokens 2`, Nano only) keeps both drafts for each of
+exactly two decoding requests, replays the wide-pair verification graph, and stages both slots'
+draft proposals under one host wait; every other round keeps the legacy widths, per-slot draft
+loop and eager fallback. With seven lookup
 drafts and two MTP drafts, the engine therefore reserves seven intermediate states in total,
 including at `--max-concurrency 8`. `--lookup-ngram N` sets the
 lookup's length beside `--spec mtp` too. The engine ignores `--ngram-draft-tokens` for this drafter.

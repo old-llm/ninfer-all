@@ -1,8 +1,9 @@
 // Mistral 5 Nano's opt-in MTP wide-pair scheduling is a pure width contract: with the flag off
 // every width, trail size and round is the legacy one, and with it on only exactly two active
-// decoders keep MTP width 2. These CPU checks hold the width rule, the verification-trail peak
-// and rollback row layout, the sampling buffer capacities of a 3-slot engine, and the graph
-// eligibility / eager fallback conditions independently of CUDA.
+// decoders keep MTP width 2. These CPU checks hold the width rule, the one-slot fast bypass,
+// active-count transitions 2->1->2, the two-slot MTP2 hot-path gate and its legacy fallback, the
+// verification-trail peak and rollback row layout, the sampling buffer capacities of a 3-slot
+// engine, and the graph eligibility / eager fallback conditions independently of CUDA.
 
 #include "runtime/contract/draft_round.h"
 
@@ -14,7 +15,11 @@
 
 namespace {
 
+using ninfer::runtime::mtp_two_slot_hot_path;
 using ninfer::runtime::mtp_wide_pairs_enabled;
+using ninfer::runtime::mtp_wide_pairs_round;
+using ninfer::runtime::pair_graph_route;
+using ninfer::runtime::PairGraphRoute;
 using ninfer::runtime::round_drafts;
 using ninfer::runtime::verification_rows;
 
@@ -73,20 +78,95 @@ void three_or_more_active_decoders_fall_back() {
 }
 
 void trait_and_fallback_gates() {
-    require(mtp_wide_pairs_enabled(true, true, 2, 0), "eligible gate rejected wide pairs");
-    require(!mtp_wide_pairs_enabled(false, true, 2, 0), "non-Nano geometry enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, false, 2, 0), "flag-off gate enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, true, 0, 0), "zero MTP drafts enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, true, 1, 0), "MTP1 enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, true, 3, 0), "MTP3 enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, true, 2, 1), "lookup drafts enabled wide pairs");
-    require(!mtp_wide_pairs_enabled(true, true, 2, 7), "lookup drafts enabled wide pairs");
+    require(mtp_wide_pairs_enabled(true, true, 2, 0, 2), "eligible gate rejected wide pairs");
+    require(!mtp_wide_pairs_enabled(false, true, 2, 0, 2), "non-Nano geometry enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, false, 2, 0, 2), "flag-off gate enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 0, 0, 2), "zero MTP drafts enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 1, 0, 2), "MTP1 enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 3, 0, 2), "MTP3 enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 2, 1, 2), "lookup drafts enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 2, 7, 2), "lookup drafts enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 2, 0, 0), "zero slots enabled wide pairs");
+    require(!mtp_wide_pairs_enabled(true, true, 2, 0, 1), "one slot enabled wide pairs");
+    require(mtp_wide_pairs_enabled(true, true, 2, 0, 3), "three slots lost wide pairs");
     // A failed gate falls back to the legacy scheduler input, never to a wider round.
-    require(round_drafts(2, 2, mtp_wide_pairs_enabled(true, false, 2, 0)) == 1 &&
-                round_drafts(2, 2, mtp_wide_pairs_enabled(true, true, 2, 4)) == 1 &&
-                round_drafts(2, 2, mtp_wide_pairs_enabled(false, true, 2, 0)) == 1 &&
-                round_drafts(2, 2, mtp_wide_pairs_enabled(true, true, 3, 0)) == 1,
+    require(round_drafts(2, 2, mtp_wide_pairs_enabled(true, false, 2, 0, 2)) == 1 &&
+                round_drafts(2, 2, mtp_wide_pairs_enabled(true, true, 2, 4, 2)) == 1 &&
+                round_drafts(2, 2, mtp_wide_pairs_enabled(false, true, 2, 0, 2)) == 1 &&
+                round_drafts(2, 2, mtp_wide_pairs_enabled(true, true, 3, 0, 2)) == 1 &&
+                round_drafts(2, 2, mtp_wide_pairs_enabled(true, true, 2, 0, 1)) == 1,
             "a failed wide-pair gate did not fall back to legacy width");
+}
+
+void two_slot_hot_path_is_opt_in_with_legacy_fallback() {
+    require(mtp_two_slot_hot_path(true, 2, 0, 2, 2), "eligible two-slot MTP2 hot path rejected");
+    // Any change in the flag, geometry, draft width, row count or step count keeps the legacy loop.
+    require(!mtp_two_slot_hot_path(false, 2, 0, 2, 2), "flag-off enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 1, 0, 2, 2), "MTP1 enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 3, 0, 2, 3), "MTP3 enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 2, 1, 2, 2), "lookup drafts enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 2, 0, 1, 2), "single-slot call enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 2, 0, 3, 2), "three-slot call enabled the hot path");
+    require(!mtp_two_slot_hot_path(true, 2, 0, 2, 1), "one-step call enabled the hot path");
+    // A single-slot MTP2 round keeps the same width with or without the wide-pair option.
+    require(round_drafts(1, 2, true) == round_drafts(1, 2, false),
+            "wide pairs changed the single-slot MTP2 width");
+    // Three active decoders keep the legacy width and never enter the two-slot hot path.
+    require(round_drafts(3, 2, true) == 1 && !mtp_two_slot_hot_path(true, 2, 0, 3, 1),
+            "three-slot fallback changed");
+}
+
+void one_slot_and_ineligible_rounds_fast_bypass() {
+    const bool configured = mtp_wide_pairs_enabled(true, true, 2, 0, kSlots);
+    require(configured, "three-slot configured gate rejected wide pairs");
+    require(!mtp_wide_pairs_round(1, configured), "lone decoder did not bypass wide pairs");
+    require(!mtp_wide_pairs_round(0, configured), "idle round did not bypass wide pairs");
+    require(!mtp_wide_pairs_round(3, configured), "three decoders did not bypass wide pairs");
+    require(!mtp_wide_pairs_round(4, configured), "four decoders did not bypass wide pairs");
+    require(mtp_wide_pairs_round(2, configured), "two decoders did not enable wide pairs");
+    require(!mtp_wide_pairs_round(2, false), "disabled gate entered wide pairs");
+    // One-slot engines resolve the option off at startup, never entering the wide path.
+    const bool one_slot = mtp_wide_pairs_enabled(true, true, 2, 0, 1);
+    require(!one_slot && !mtp_wide_pairs_round(1, one_slot),
+            "one-slot engine kept wide pairs eligible");
+}
+
+void two_one_two_transitions_recompute_round_eligibility() {
+    // Active decoder counts across 2 -> 1 -> 2 on a three-slot engine: only the two-active
+    // rounds use wide pairs, and the lone round keeps the legacy full width (2 drafts) without
+    // carrying wide-pair state into the next pair. Three active rounds take the legacy one-draft
+    // limit, then two active resumes the wide pair.
+    const bool configured = mtp_wide_pairs_enabled(true, true, 2, 0, kSlots);
+    const std::array<std::size_t, 7> active{2, 1, 2, 1, 2, 3, 2};
+    const std::array<std::uint32_t, 7> drafts{2, 2, 2, 2, 2, 1, 2};
+    for (std::size_t i = 0; i < active.size(); ++i) {
+        const bool wide = mtp_wide_pairs_round(active[i], configured);
+        require(wide == (active[i] == 2), "transition round had stale wide-pair eligibility");
+        require(round_drafts(active[i], 2, wide) == drafts[i],
+                "transition round changed the scheduled draft width");
+        require(active[i] * drafts[i] <= verification_rows(kSlots, 2, configured),
+                "transition round exceeds reserved verification trail");
+    }
+    // Ordered peer pair 0&1 uses the wide graph before and after each 2->1->2 transition.
+    const auto route = [&](std::uint32_t first, std::uint32_t second, bool steered) {
+        return pair_graph_route(true, mtp_wide_pairs_round(2, configured), steered, 2, first,
+                                second, 3, 3);
+    };
+    require(route(0, 1, false) == PairGraphRoute::VerifyWide, "0&1 pair lost wide graph");
+    require(route(1, 0, false) == PairGraphRoute::VerifyWide, "1&0 pair lost wide graph");
+    require(route(0, 1, true) == PairGraphRoute::None, "steered pair must bypass wide graph");
+    // After 2->1->2 with another slot surviving, a non-peer pair bypasses the wide graph and
+    // runs eager with the same three-token rows.
+    const bool two_active = mtp_wide_pairs_round(2, configured);
+    require(pair_graph_route(true, two_active, false, 2, 1, 2, 3, 3) ==
+                PairGraphRoute::None,
+            "non-peer pair 1&2 must bypass the wide graph");
+    require(pair_graph_route(true, two_active, false, 2, 0, 2, 3, 3) ==
+                PairGraphRoute::None,
+            "non-peer pair 0&2 must bypass the wide graph");
+    require(2 * 3 <= kProjectionTokens &&
+                2 * (3 - 1) <= verification_rows(kSlots, 2, configured),
+            "bypassed two-active round does not fit eager limits");
 }
 
 void verification_trail_peak_matches_slots() {
@@ -229,12 +309,12 @@ void graph_eligibility_and_eager_fallback() {
     // Model Executor::together(): a pair graph is selected only for a two-row group in slot
     // order 0&1 (the peer is slot^1), not steered, verifies, widths 3/3, wide pairs on and
     // captured/ready. Everything else runs the same widths eagerly.
-    const auto pair_graph = [](const std::vector<int>& active_slots, bool steered,
-                               bool ready) {
+    const auto pair_graph = [](const std::vector<int>& active_slots, bool steered, bool ready) {
         if (active_slots.size() != 2) { return false; }
-        const int first  = active_slots[0];
-        const int second = active_slots[1];
-        return first < 2 && second == (first ^ 1) && !steered && ready;
+        const auto route = pair_graph_route(
+            true, true, steered, 2, std::uint32_t(active_slots[0]),
+            std::uint32_t(active_slots[1]), 3, 3);
+        return route == PairGraphRoute::VerifyWide && ready;
     };
     require(pair_graph({0, 1}, false, true), "eligible 0&1 pair must use pair_verify_wide");
     require(!pair_graph({0, 1}, true, true), "steered 0&1 pair must fall back eager");
@@ -242,6 +322,16 @@ void graph_eligibility_and_eager_fallback() {
     require(!pair_graph({0, 2}, false, true), "slots 0&2 have no pair graph");
     require(!pair_graph({1, 2}, false, true), "slots 1&2 have no pair graph");
     require(!pair_graph({0, 1, 2}, false, true), "three active rows have no pair graph");
+    require(pair_graph_route(false, true, false, 2, 0, 1, 1, 1) == PairGraphRoute::Decode,
+            "two-row decode lost pair decode graph");
+    require(pair_graph_route(true, true, false, 2, 0, 1, 2, 2) == PairGraphRoute::Verify,
+            "two-row MTP1 verify lost pair verify graph");
+    require(pair_graph_route(true, false, false, 2, 0, 1, 3, 3) == PairGraphRoute::None,
+            "disabled wide pairs selected wide pair graph");
+    require(pair_graph_route(true, true, false, 2, 0, 1, 3, 2) == PairGraphRoute::None,
+            "mixed widths selected wide pair graph");
+    require(pair_graph_route(true, true, false, 1, 0, 1, 3, 3) == PairGraphRoute::None,
+            "uncaptured pair slots selected wide pair graph");
     // Eager fallback carries the same three-token rows and fits one packed projection call;
     // the trail layout offset for the second sequence is (width - 1) rows == 2 rows.
     for (const auto active : {1U, 2U, 3U}) {
@@ -271,6 +361,9 @@ int main() {
         only_two_active_decoders_keep_mtp2();
         three_or_more_active_decoders_fall_back();
         trait_and_fallback_gates();
+        two_slot_hot_path_is_opt_in_with_legacy_fallback();
+        one_slot_and_ineligible_rounds_fast_bypass();
+        two_one_two_transitions_recompute_round_eligibility();
         verification_trail_peak_matches_slots();
         rollback_offsets_and_holds_stay_in_bounds();
         verification_buffers_fit_the_three_slot_configuration();

@@ -102,7 +102,8 @@ struct SpeculativeOptions {
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
     // Experimental, default off, Mistral 5 Nano only: keep two MTP drafts for each of exactly
     // two concurrent decoding requests (three-token verification rows) and capture the wide
-    // pair graph; three or more decoding requests keep the legacy one-draft limit.
+    // pair graph; three or more decoding requests keep the legacy one-draft limit, and a
+    // one-slot Engine bypasses the option at startup.
     bool mtp_wide_pairs = false;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
@@ -819,6 +820,14 @@ struct EngineOptions {
     // Qwen4Exp limits a prefill span to this many chunks when a concurrent
     // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
     std::uint32_t peer_prefill_span_chunks = 0;
+    // Opt-in two-slot prompt-start fairness (Mistral 5, Flint and Muse Glimmer; off by default):
+    // when exactly two requests are active, one decoding and one with a plain prompt, the prompt
+    // may run its next prefill step after one decode round instead of the configured
+    // decode-rounds-per-prefill share. Each prompt gets at most one boosted step and each
+    // decoding request donates at most one such step, so neither stream starves; the scheduler
+    // reorders existing prefill units only, leaving chunk boundaries and prefix-cache frontiers
+    // unchanged.
+    bool two_slot_prefill_fairness = false;
     // While another request generates, a prefill step is cut so the prefill cost model, scaled by
     // the ratio of observed to predicted step times, predicts it to take at most this many
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then

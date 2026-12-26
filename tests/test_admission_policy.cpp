@@ -97,6 +97,25 @@ int main() {
                           prefill_delay(16, 1024, 2048) == 32 &&
                           prefill_delay(65536, 65536, 65536) == 65536,
                       "prefill pacing lost minimum, rounding, span length or wide multiplication");
+    using ninfer::runtime::kTwoSlotPrefillDecodeTurn;
+    using ninfer::runtime::two_slot_prefill_boost;
+    using ninfer::runtime::two_slot_prefill_decode_rounds;
+    failures += check(two_slot_prefill_boost(true, true, 2, 1, false, 8192, 0) &&
+                          two_slot_prefill_boost(true, true, 2, 1, false, 32768, 0) &&
+                          !two_slot_prefill_boost(false, true, 2, 1, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, false, 2, 1, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 1, 1, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 3, 1, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 2, 0, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 2, 2, false, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 2, 1, true, 8192, 0) &&
+                          !two_slot_prefill_boost(true, true, 2, 1, false, 0, 0) &&
+                          !two_slot_prefill_boost(true, true, 2, 1, false, 8192, 1),
+                      "two-slot prefill fairness gate changed");
+    failures += check(two_slot_prefill_decode_rounds(128, true) == kTwoSlotPrefillDecodeTurn &&
+                          two_slot_prefill_decode_rounds(1, true) == kTwoSlotPrefillDecodeTurn &&
+                          two_slot_prefill_decode_rounds(128, false) == 128,
+                      "two-slot prefill fairness changed the bounded decode turn");
     const std::array<ActiveAdmissionSnapshot, 2> incumbents{
         ActiveAdmissionSnapshot{.request_id = 1},
         ActiveAdmissionSnapshot{.request_id = 2},

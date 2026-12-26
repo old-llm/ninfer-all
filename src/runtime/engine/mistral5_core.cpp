@@ -226,11 +226,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5");
     run.mtp_wide_pairs = mtp_wide_pairs_enabled(!model->flash, spec.mtp_wide_pairs,
-                                                run.mtp_tokens, run.lookup_tokens);
+                                                run.mtp_tokens, run.lookup_tokens, run.sequences);
     if (spec.mtp_wide_pairs && !run.mtp_wide_pairs) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5: --mtp-wide-pairs disabled while context lookup drafts "
-                           "share a round");
+                           run.sequences < 2
+                               ? "Mistral 5: --mtp-wide-pairs disabled: one sequence slot"
+                               : "Mistral 5: --mtp-wide-pairs disabled while context lookup "
+                                 "drafts share a round");
     }
     run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens),
                                       run.mtp_wide_pairs);

@@ -140,6 +140,12 @@ DeepSeek-V4.1: the prompt rows that blocks 21 to 39, which keep no compressed ca
 
 Decode rounds that run before each prefill chunk while other requests generate, so a long prompt does not leave them one token per chunk; proportionally fewer, at least one, before a shorter prefill unit, so a short prompt gets in after one round; `1` alternates strictly, a larger value keeps streams responsive and makes the prompt finish later. Qwen3.8-Flash-Next counts a speculative round as the tokens its requests fed on average.
 
+#### `--two-slot-prefill-fairness`
+
+`--two-slot-prefill-fairness`, `--no-two-slot-prefill-fairness` · **Default** off
+
+When exactly two requests are active, one decoding and one with a plain prompt, let that prompt's next prefill step run after one decode round instead of waiting the configured `--decode-rounds-per-prefill` share. A prompt receives at most one boosted step and a decoding request lends at most one, so neither stream starves; the scheduler reorders existing prefill units only, so chunk boundaries, prefix-cache frontiers and cancellation handling are unchanged. Off by default; Mistral 5, Flint and Muse Glimmer. See [execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior).
+
 #### `--prefill-stall-budget-ms`
 
 `--prefill-stall-budget-ms N|round` · **Default** `round` past `--max-concurrency 8`, else `0` (off)

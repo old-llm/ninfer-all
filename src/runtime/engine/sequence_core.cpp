@@ -108,6 +108,15 @@ bool request_error(const std::exception_ptr& error) {
     return false;
 }
 
+template <class Instance>
+bool executor_mtp_wide_pairs(Instance& instance) {
+    if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+        return instance.executor->options().mtp_wide_pairs;
+    } else {
+        return false;
+    }
+}
+
 } // namespace
 
 // The fields of an image's record past its position: the instance's own (Instance::ImageHeader),
@@ -211,6 +220,10 @@ struct SequenceCore<Instance>::Request {
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
     bool decoding              = false;
+    // Opt-in two-slot prompt-start fairness (prefill_policy.h): one boosted prefill step per
+    // prompt, and this decoder has already lent its one boosted turn.
+    std::uint32_t prefill_boost_steps = 0;
+    bool prefill_boost_donated        = false;
     bool penalties             = false;
     bool post_thinking         = false;
     std::uint32_t position     = 0;
@@ -291,6 +304,9 @@ struct SequenceCore<Instance>::Impl {
     // A context lookup's drafts a round (--lookup-draft-tokens) and the model drafter's
     // (--draft-tokens).
     const std::uint32_t lookup_drafts, model_drafts;
+    // Opt-in Mistral 5 Nano wide pairs, resolved once at startup; the round checks it only with
+    // exactly two active decoders and otherwise takes the legacy fast bypass with no option query.
+    const bool mtp_wide_pairs;
     const SpeculativeBackend backend;
     const bool draft_probes;
     // Verify through the first edge or prefix at or below the requested probability.
@@ -350,6 +366,7 @@ struct SequenceCore<Instance>::Impl {
     static constexpr std::uint32_t kMinSharedPiece = 64;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    const bool two_slot_prefill_fairness;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -387,6 +404,7 @@ struct SequenceCore<Instance>::Impl {
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           model_drafts(i.executor->draft_tokens()),
+          mtp_wide_pairs(executor_mtp_wide_pairs(i)),
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
@@ -397,7 +415,8 @@ struct SequenceCore<Instance>::Impl {
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          two_slot_prefill_fairness(options.two_slot_prefill_fairness) {
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -1278,7 +1297,9 @@ struct SequenceCore<Instance>::Impl {
             throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                "prepared prompt exceeds Engine max_context");
         }
-        r.admitted           = Clock::now();
+        r.admitted              = Clock::now();
+        r.prefill_boost_steps   = 0;
+        r.prefill_boost_donated = false;
         hold_context(s, context_grant(r));
         // Resume from the sequence's live state when the prompt continues it, else from its
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
@@ -1397,18 +1418,41 @@ struct SequenceCore<Instance>::Impl {
     // request waits for its grammar mask).
     bool step() {
         std::shared_ptr<Request> prefilling;
-        bool decoding = false;
+        std::shared_ptr<Request> decoding_ready_request;
+        std::size_t active_requests       = 0;
+        std::size_t decode_ready_requests = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
+            ++active_requests;
             if (slot.request->decoding) {
                 // A request runs a decode step unless its kept logits still wait for their mask.
-                decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
+                if (!slot.request->awaiting_sample || mask_ready(*slot.request)) {
+                    ++decode_ready_requests;
+                    if (!decoding_ready_request) { decoding_ready_request = slot.request; }
+                }
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
                 prefilling = slot.request;
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
+        const bool decoding = decode_ready_requests != 0;
+        std::uint32_t prefill_rounds = 0;
+        bool boost                   = false;
+        if (prefilling && decoding) {
+            const std::uint32_t unit = prefill_step_tokens(*prefilling);
+            prefill_rounds = decode_rounds_before(unit);
+            boost = two_slot_prefill_boost(
+                two_slot_prefill_fairness, plain_prompt(*prefilling), active_requests,
+                decode_ready_requests,
+                decoding_ready_request && decoding_ready_request->prefill_boost_donated,
+                unit, prefilling->prefill_boost_steps);
+            prefill_rounds = two_slot_prefill_decode_rounds(prefill_rounds, boost);
+        }
+        if (prefilling && (!decoding || decode_run >= prefill_rounds)) {
             decode_run = 0;
+            if (boost) {
+                ++prefilling->prefill_boost_steps;
+                decoding_ready_request->prefill_boost_donated = true;
+            }
             try {
                 shared_prefill_step(prefilling);
             } catch (...) { fail(prefilling, std::current_exception()); }
@@ -1449,12 +1493,12 @@ struct SequenceCore<Instance>::Impl {
         return until;
     }
 
-    // Decode rounds that run before a prefill step while other requests generate: the configured
-    // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
-    // prompt is not held behind a long chunk's worth of decode rounds.
-    [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
+    // Decode rounds that run before a prefill step of `unit_tokens` while other requests
+    // generate: the configured rounds per full chunk, proportionally fewer (at least one) before
+    // a shorter step, so a short prompt is not held behind a long chunk's worth of decode rounds.
+    [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t unit_tokens) const {
         return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
-                             prefill_step_tokens(r));
+                             unit_tokens);
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -2546,12 +2590,11 @@ struct SequenceCore<Instance>::Impl {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
         // The drafter's drafts a round, and a context lookup's.
-        // Opt-in Mistral 5 Nano wide pairs: two active decoders keep two drafts each.
-        bool wide_pairs = false;
-        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
-            wide_pairs = instance.executor->options().mtp_wide_pairs && model_drafts == 2 &&
-                         lookup_drafts == 0;
-        }
+        // Opt-in Mistral 5 Nano wide pairs: exactly two active decoders keep two drafts each;
+        // every other active count takes the legacy fast bypass, recomputed each round so
+        // 2->1->2 transitions neither retain nor re-enter stale wide-pair state.
+        const bool wide_pairs = mtp_wide_pairs_round(
+            decoding, mtp_wide_pairs && model_drafts == 2 && lookup_drafts == 0);
         const std::uint32_t steps        = round_drafts(decoding, model_drafts, wide_pairs);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
@@ -2857,12 +2900,9 @@ struct SequenceCore<Instance>::Impl {
             sequences.push_back(request->slot);
             anchors.push_back(request->feed.front());
         }
-        std::vector<TokenId> all_drafts(b * drafts);
         std::vector<std::uint32_t> draft_extents(b);
         for (std::size_t j = 0; j < b; ++j) {
             draft_extents[j] = static_cast<std::uint32_t>(proposals[j].size());
-            std::copy(proposals[j].begin(), proposals[j].end(),
-                      all_drafts.begin() + std::ptrdiff_t(j * drafts));
         }
         // Each row verifies the drafts its output budget leaves room for (the correction takes one
         // more token).
@@ -2876,11 +2916,15 @@ struct SequenceCore<Instance>::Impl {
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
         const std::size_t w = k + 1;
         const auto columns  = static_cast<std::int32_t>(w);
+        // Fill the packed proposal rows directly from the proposals; a shorter row keeps the zero
+        // padding its fixed-width staging had, without a second all-drafts copy.
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
-            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * drafts),
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts + k));
+            const std::size_t take = std::min(k, proposals[j].size());
+            proposed.insert(proposed.end(), proposals[j].begin(),
+                            proposals[j].begin() + std::ptrdiff_t(take));
+            proposed.resize(proposed.size() + (k - take), TokenId{0});
         }
         // The rows are packed at their own widths, no row verifying columns it cannot take; a row
         // that gathers logprobs keeps every row at the round's width, the layout their gather reads.

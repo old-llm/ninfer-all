@@ -16,6 +16,7 @@
 #include "models/kv_page_pool.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "runtime/contract/draft_round.h"
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/kv_cache_seal.h"
@@ -227,6 +228,12 @@ struct Core {
     // (2026 Nano graph recipe contributors, #1170). Bound graph storage independently
     // of the request limit. The two orders bind different KV and recurrence pointers.
     static constexpr std::uint32_t kGraphTokens = 4;
+    // The opt-in two-slot MTP2 hot path stages both proposals before one host wait. A pair graph
+    // verifies at most 2 * 3 tokens; both stages of the proposal input are sized for kSpanChunks.
+    static constexpr std::size_t kProposalStages = 2;
+    static constexpr std::size_t kPairInputStages = 2;
+    static constexpr std::size_t kPairInputTokens = 2 * 3;
+    static constexpr std::size_t kPairInputInts = kPairInputTokens + 2;
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
         // This slot first, its peer second: 1+1 tokens, 2+2 (MTP1), 3+3 (opt-in MTP2 wide pair).
@@ -262,7 +269,16 @@ struct Core {
 
     ExpertDelivery::Call call; // of the MoE layer that runs
     DeviceBuffer draft_ids, draft_probs, draft_state, image_input;
-    std::unique_ptr<PinnedHostBuffer> drafted; // the drafts and then their log-probabilities
+    std::size_t proposal_stages = 1;
+    // The drafts and then their log-probabilities, one stage per proposal in flight.
+    std::unique_ptr<PinnedHostBuffer> drafted;
+    // Each proposal's anchor and positions, one pinned stage per proposal in flight.
+    std::unique_ptr<PinnedHostBuffer> proposal_input;
+    // A wide-pair graph's tokens and positions, uploaded from pinned host memory.
+    std::unique_ptr<PinnedHostBuffer> pair_input;
+    std::array<std::unique_ptr<Mark>, kPairInputStages> pair_input_used;
+    std::array<bool, kPairInputStages> pair_input_pending{};
+    std::size_t pair_input_stage = 0;
     DeviceBuffer pixels;
     // A streamed tower's window (Model::Vision::streamed): block i's matrices go to slot i % 2 on
     // `copy` while block i - 1 computes from the other.
@@ -625,7 +641,16 @@ struct Core {
                                                                 ops::LinearPolicy::AllowA8, 1, 1));
             }
             head_space = std::make_unique<WorkspaceArena>(bytes);
-            drafted    = std::make_unique<PinnedHostBuffer>(options.mtp_tokens * 2 * sizeof(float));
+            proposal_stages = options.mtp_wide_pairs ? kProposalStages : 1;
+            drafted = std::make_unique<PinnedHostBuffer>(
+                proposal_stages * std::size_t(options.mtp_tokens) * 2 * sizeof(float));
+            proposal_input = std::make_unique<PinnedHostBuffer>(
+                proposal_stages * (1 + kSpanChunks) * sizeof(std::int32_t));
+            if (options.mtp_wide_pairs) {
+                pair_input = std::make_unique<PinnedHostBuffer>(
+                    kPairInputStages * kPairInputInts * sizeof(std::int32_t));
+                for (auto& event : pair_input_used) { event = std::make_unique<Mark>(); }
+            }
             memory.drafter_bytes = draft_ids.bytes + draft_probs.bytes + draft_state.bytes + bytes;
         }
         if (tensor_cores) { ahead = std::make_unique<models::WeightReadAhead>(); }
@@ -816,6 +841,11 @@ struct Core {
     }
 
     ~Core() {
+        for (std::size_t i = 0; i < pair_input_used.size(); ++i) {
+            if (pair_input_used[i] && pair_input_pending[i]) {
+                (void)ninfer::wait_for_event(pair_input_used[i]->event);
+            }
+        }
         if (growing) { (void)ninfer::wait_for_stream(stream); }
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
@@ -1969,33 +1999,55 @@ struct Core {
         ops::argmax_logprobs(head, nullptr, vocab, token, logprob, *head_space, stream);
     }
 
-    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+    // One proposal's device work and its two device-to-host copies, staged in `stage` without
+    // waiting. The caller collects it after a wait that also covers any earlier staged proposals.
+    void propose_launch(std::uint32_t slot, int anchor, int steps, std::size_t stage) {
         auto& seq = sequences.at(slot);
         back(seq, seq.position + std::uint32_t(steps));
-        std::array<int, kSpanChunks> at{};
-        for (int j = 0; j < steps; ++j) { at[j] = int(seq.position) - 1 + j; }
+        const int first = int(seq.position) - 1;
+        auto* staged    = static_cast<std::int32_t*>(proposal_input->data()) +
+                          stage * (1 + kSpanChunks);
+        std::int32_t* staged_anchor    = staged;
+        std::int32_t* staged_positions = staged + 1;
+        *staged_anchor = anchor;
+        for (int j = 0; j < steps; ++j) { staged_positions[j] = first + j; }
         auto* ids = static_cast<int*>(draft_ids.p);
-        CUDA_CHECK(cudaMemcpyAsync(ids, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(ids, staged_anchor, sizeof(int), cudaMemcpyHostToDevice,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, staged_positions, sizeof(int) * steps,
+                                   cudaMemcpyHostToDevice, stream));
         for (int j = 0; j < steps; ++j) {
             if (slot < graphs.size() && std::size_t(j) < graphs[slot].draft.size()) {
                 graphs[slot].draft[j].launch(stream);
             } else {
-                draft_step(seq, j, at[j] + 1);
+                draft_step(seq, j, first + j + 1);
             }
         }
         // A copy to pageable memory waits for the stream inside the driver, with the driver's lock:
         // the expert service, whose copies the graphs wait for, could then create no event.
-        auto* token = static_cast<int*>(drafted->data());
-        auto* log   = static_cast<float*>(drafted->data()) + options.mtp_tokens;
+        const std::size_t stride = std::size_t(options.mtp_tokens) * 2 * sizeof(float);
+        auto* out                = static_cast<std::byte*>(drafted->data()) + stage * stride;
+        auto* token              = reinterpret_cast<int*>(out);
+        auto* log = reinterpret_cast<float*>(out) + options.mtp_tokens;
         CUDA_CHECK(
             cudaMemcpyAsync(token, ids + 1, sizeof(int) * steps, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaMemcpyAsync(log, draft_probs.p, sizeof(float) * steps,
                                    cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+    }
+
+    void propose_collect(int steps, std::size_t stage, int* result, float* confidence) {
+        const std::size_t stride = std::size_t(options.mtp_tokens) * 2 * sizeof(float);
+        auto* out                = static_cast<std::byte*>(drafted->data()) + stage * stride;
+        auto* token              = reinterpret_cast<int*>(out);
+        auto* log                = reinterpret_cast<float*>(out) + options.mtp_tokens;
         std::copy_n(token, steps, result);
         std::transform(log, log + steps, confidence, [](float p) { return std::exp(p); });
+    }
+
+    void propose(std::uint32_t slot, int anchor, int steps, int* result, float* confidence) {
+        propose_launch(slot, anchor, steps, 0);
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        propose_collect(steps, 0, result, confidence);
     }
 
     // The LoRA scales of a call whose rows come in chunks of up to `chunk` (Parts), each site's
@@ -2270,6 +2322,28 @@ struct Core {
         seq.position += std::uint32_t(input.size());
     }
 
+    // Uploads a pair graph's tokens and positions through a pinned stage so the replay does not
+    // stage the input from pageable memory. The event is recorded after the copies, before the
+    // graph, so reusing the stage waits only for its upload, not for the graph.
+    void upload_pair_input(Tokens ids, const std::array<int, kernels::projection_tokens>& at,
+                           int count) {
+        const std::size_t stage = pair_input_stage;
+        if (pair_input_pending[stage]) {
+            CUDA_CHECK(ninfer::wait_for_event(pair_input_used[stage]->event));
+            pair_input_pending[stage] = false;
+        }
+        auto* host = static_cast<std::int32_t*>(pair_input->data()) + stage * kPairInputInts;
+        std::copy_n(ids.begin(), ids.size(), host);
+        std::copy_n(at.begin(), count, host + kPairInputTokens);
+        CUDA_CHECK(cudaMemcpyAsync(tokens.p, host, ids.size_bytes(), cudaMemcpyHostToDevice,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(position.p, host + kPairInputTokens, count * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(pair_input_used[stage]->event, stream));
+        pair_input_pending[stage] = true;
+        pair_input_stage          = (stage + 1) % kPairInputStages;
+    }
+
     // A few tokens of each of several sequences, all with their logits, in calls of up to
     // projection_tokens: the calls read the fixed weights once for their sequences.
     void together(Indices slots, Tokens input, Indices widths, bool verifies) {
@@ -2306,24 +2380,29 @@ struct Core {
                 std::any_of(ids.begin(), ids.end(), [](int id) { return id < 0 || id >= vocab; })) {
                 throw std::invalid_argument("Invalid Mistral 5 token or logit range");
             }
-            CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), ids.size_bytes(),
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
-                                       cudaMemcpyHostToDevice, stream));
             // Only the first group starts at both logit row zero and trail row zero.
             // A mixed width, another slot or a call with adapter scales runs as usual.
             DecodeGraphExecutable* pair = nullptr;
-            if (count == 2 && !row && slots[0] < graphs.size() && slots[1] == (slots[0] ^ 1U) &&
-                !parts[0].sequence->steered && !parts[1].sequence->steered) {
-                auto& g = graphs[slots[0]];
-                if (!verifies) {
-                    pair = &g.pair_decode;
-                } else if (widths[0] == 2 && widths[1] == 2) {
-                    pair = &g.pair_verify;
-                } else if (widths[0] == 3 && widths[1] == 3 && options.mtp_wide_pairs &&
-                           g.pair_verify_wide.ready()) {
-                    pair = &g.pair_verify_wide;
+            if (count == 2 && !row) {
+                const auto route = runtime::pair_graph_route(
+                    verifies, options.mtp_wide_pairs,
+                    parts[0].sequence->steered || parts[1].sequence->steered,
+                    std::uint32_t(graphs.size()), slots[0], slots[1], widths[0], widths[1]);
+                if (route != runtime::PairGraphRoute::None) {
+                    auto& g = graphs[slots[0]];
+                    pair    = route == runtime::PairGraphRoute::Decode ? &g.pair_decode
+                            : route == runtime::PairGraphRoute::Verify ? &g.pair_verify
+                                                                       : &g.pair_verify_wide;
                 }
+            }
+            if (pair && pair->ready() && pair_input && options.mtp_wide_pairs &&
+                n <= int(kPairInputTokens)) {
+                upload_pair_input(ids, at, count);
+            } else {
+                CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), ids.size_bytes(),
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream));
             }
             if (pair && pair->ready()) {
                 pair->launch(stream);
@@ -2812,6 +2891,21 @@ Tensor Executor::logits(std::uint32_t rows) const {
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
                      std::span<float> confidence) {
     (*impl_)([&](auto& p) {
+        const bool hot = runtime::mtp_two_slot_hot_path(
+            p.options.mtp_wide_pairs, p.options.mtp_tokens, p.options.lookup_tokens, slots.size(),
+            steps);
+        using Run = std::remove_reference_t<decltype(p)>;
+        if (hot && p.proposal_input && p.drafted && p.proposal_stages >= Run::kProposalStages) {
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                p.propose_launch(slots[i], anchors[i], int(steps), i);
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                p.propose_collect(int(steps), i, drafts.data() + i * steps,
+                                  confidence.data() + i * steps);
+            }
+            return;
+        }
         for (std::size_t i = 0; i < slots.size(); ++i) {
             p.propose(slots[i], anchors[i], int(steps), drafts.data() + i * steps,
                       confidence.data() + i * steps);
