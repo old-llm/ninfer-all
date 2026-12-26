@@ -953,7 +953,11 @@ struct SequenceCore<Instance>::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        const std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        // Lossless prefix reuse: a resumed prompt must run the same span sizes as a whole
+        // read. Round the departure frontier down to the prompt-step (span) grid.
+        const std::uint32_t step = instance.executor->prompt_step();
+        const std::uint32_t grid = step > 0 ? step : MessageCheckpoint::kGrain;
+        const std::uint32_t at = r.departs / grid * grid;
         if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
             return;
         }
@@ -3626,6 +3630,14 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         memory.drafter_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
+    if constexpr (requires { impl_->instance.executor->graph_bytes(); }) {
+        out.cuda_graph_allowance_bytes = impl_->instance.executor->graph_allowance_bytes();
+        if (impl_->instance.executor->options().cuda_graphs) {
+            out.cuda_graph_measured_bytes = impl_->instance.executor->graph_bytes();
+        } else {
+            out.cuda_graph_measured_bytes.reset();
+        }
+    }
     if constexpr (requires { memory.vision_encode_bytes; }) {
         if (memory.vision_encode_bytes) {
             VisionWorkspaceMemorySummary vision{

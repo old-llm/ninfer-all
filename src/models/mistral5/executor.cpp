@@ -140,8 +140,14 @@ struct Core {
     static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
     static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
     [[nodiscard]] std::size_t launch_reserve() const {
-        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+        if (!options.cuda_graphs) { return kKernelReserve; }
+        if (options.cuda_graph_allowance_bytes != 0) {
+            return std::max<std::size_t>(std::size_t(64) << 20,
+                                         std::size_t(options.cuda_graph_allowance_bytes));
+        }
+        return kGraphReserve;
     }
+    std::uint64_t graph_bytes = 0;
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};
     // The shared KV page pool (Options::kv_page_budget_bytes) behind the sequences' caches, which
@@ -211,6 +217,7 @@ struct Core {
         [[nodiscard]] void* grouping() const { return lent.p ? lent_workspace : workspace.p; }
     };
     std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
+    models::ExpertOwners hot_owners; // host/disk hot placement, [layer][rank][expert id]
     std::vector<Peer> peers; // by rank; rank 0's is unused
     std::unique_ptr<ExpertParallelExchange> exchange;
     DeviceBuffer pack, local; // rank 0's input of a call and its pairs' IDs
@@ -728,7 +735,8 @@ struct Core {
         }
         if (!m.banks.empty()) {
             const std::uint32_t held = ranges.empty() ? experts : ranges[0].second;
-            std::vector<ExpertDeliveryLayer> sources = delivery_sources(0, held);
+            std::vector<ExpertDeliveryLayer> sources =
+                hot_owners.empty() ? delivery_sources(0, held) : hot_delivery_sources(0);
             ExpertDeliveryOptions transport;
             transport.pair_capacity = options.prefill_chunk * routes;
             transport.top_k         = routes;
@@ -798,7 +806,10 @@ struct Core {
                 RankContext rank   = device.rank(r);
                 rank.stream        = peers[r].stream;
                 peers[r].delivery  = std::make_unique<ExpertDelivery>(
-                    rank, m.files, delivery_sources(ranges[r].first, ranges[r].second), peer);
+                    rank, m.files,
+                    hot_owners.empty() ? delivery_sources(ranges[r].first, ranges[r].second)
+                                       : hot_delivery_sources(r),
+                    peer);
             }
         }
     }
@@ -831,6 +842,23 @@ struct Core {
             layer.aliases = bank.delivery.aliases;
             layer.experts.assign(bank.delivery.experts.begin() + first,
                                  bank.delivery.experts.begin() + last);
+            sources.push_back(std::move(layer));
+        }
+        return sources;
+    }
+
+    // A hot host/disk placement: rank r serves its owners[bank][r] experts, in ascending id
+    // order, as that rank's local table [0, count). placement order numbers them in `place`.
+    std::vector<ExpertDeliveryLayer> hot_delivery_sources(std::size_t rank) const {
+        std::vector<ExpertDeliveryLayer> sources;
+        for (std::size_t bank = 0; bank < model.banks.size(); ++bank) {
+            const auto& src = model.banks[bank].delivery;
+            ExpertDeliveryLayer layer;
+            layer.aliases = src.aliases;
+            layer.experts.reserve(hot_owners[bank][rank].size());
+            for (const auto e : hot_owners[bank][rank]) {
+                layer.experts.push_back(src.experts.at(e));
+            }
             sources.push_back(std::move(layer));
         }
         return sources;
@@ -1021,18 +1049,26 @@ struct Core {
             throw std::invalid_argument(
                 "Mistral 5: the first device of --tensor-split needs a share of the experts");
         }
+        if (options.expert_hot) {
+            std::span<const std::vector<std::uint64_t>> counts;
+            if (options.profile) { counts = *options.profile; }
+            hot_owners = models::place_experts(experts, model.banks.size(), ends, counts);
+        }
     }
 
     // A placement whose ranks hold other than consecutive experts: every expert's position in the
     // order of each rank's experts in turn, which route() numbers the routes by.
     void plan_place() {
-        std::vector<int> order(model.owners.size() * experts);
+        const auto& owners = !hot_owners.empty() ? hot_owners : model.owners;
+        if (owners.empty()) { return; }
+        std::vector<int> order(owners.size() * experts);
         bool plain = true;
-        for (std::size_t bank = 0; bank < model.owners.size(); ++bank) {
-            for (std::size_t r = 0; r < model.owners[bank].size(); ++r) {
-                const auto& held = model.owners[bank][r];
+        for (std::size_t bank = 0; bank < owners.size(); ++bank) {
+            for (std::size_t r = 0; r < owners[bank].size(); ++r) {
+                const auto& held = owners[bank][r];
+                const auto base  = !ranges.empty() ? ranges[r].first : model.ends[r];
                 for (std::size_t j = 0; j < held.size(); ++j) {
-                    const auto at = model.ends[r] + j;
+                    const auto at = base + j;
                     order[bank * experts + held[j]] = int(at);
                     plain &= held[j] == at;
                 }
@@ -2394,6 +2430,16 @@ std::uint32_t Executor::prompt_step() const {
     return (*impl_)([](auto& p) { return p.span_tokens; });
 }
 
+std::uint64_t Executor::graph_bytes() const {
+    return (*impl_)([](auto& p) { return p.graph_bytes; });
+}
+
+std::size_t Executor::graph_allowance_bytes() const {
+    return (*impl_)([](auto& p) {
+        return p.options.cuda_graphs ? p.launch_reserve() : std::size_t(0);
+    });
+}
+
 std::uint64_t Executor::shared_bytes() const {
     return (*impl_)([](auto& p) { return p.shared; });
 }
@@ -2509,6 +2555,8 @@ void Executor::warm_up() {
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            std::size_t free_before = 0, total_before = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_before, &total_before));
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
                 definition.capture(p.stream, body);
@@ -2557,6 +2605,9 @@ void Executor::warm_up() {
                 }
             }
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
+            std::size_t free_after = 0, total_after = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_after, &total_after));
+            p.graph_bytes = free_before > free_after ? std::uint64_t(free_before - free_after) : 0;
         }
         if (!p.delivery) { return; }
         const auto& profile = options().profile;

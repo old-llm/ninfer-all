@@ -68,9 +68,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "over several with --tensor-parallel");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
-    if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
+    if (hot && !options.tensor_parallel) {
         throw std::invalid_argument("--expert-placement hot deals Mistral 5's experts over the "
-                                    "devices of --tensor-parallel with --expert-residency device");
+                                    "devices of --tensor-parallel");
     }
     if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
         throw std::invalid_argument("Mistral 5's image encoder runs on the GPU: "
@@ -222,6 +222,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes;
     run.experts_per_token = hybrid.experts_per_token.value_or(0);
     run.holds = options.structured_output;
     run.expert_cache_bytes = options.expert_cache_bytes;
@@ -230,6 +231,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.disk               = {hybrid.mirror, hybrid.direct};
     run.expert_parallel    = options.tensor_parallel;
     run.expert_split       = options.tensor_split;
+    run.expert_hot         = hot;
     run.embeddings = models::qwen3_5::VisionEmbeddings(instance->frontend.vision_embedding_cache(),
                                                        options);
     run.expert_route_bias  = hybrid.route_bias;

@@ -20,6 +20,8 @@ struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     bool checkpoints{}, cuda_graphs{};
+    bool expert_hot{}; // --expert-placement hot over host/disk experts
+    std::uint64_t cuda_graph_allowance_bytes{};
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
@@ -108,6 +110,8 @@ public:
     Memory memory() const;
     Memory rank_memory(std::size_t rank) const;
     void warm_up();
+    std::uint64_t graph_bytes() const;
+    std::size_t graph_allowance_bytes() const;
     cudaStream_t head_stream() const;
     void check_experts() const;
     ExpertDeliveryStats expert_stats() const;
