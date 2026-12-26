@@ -1050,6 +1050,8 @@ struct Core {
             // kept_tokens (a wider chunk borrows them from its elastic cache, lend_peers()).
             const std::size_t n = options.prefill_chunk;
             const auto own = [&](std::size_t r) -> std::uint64_t {
+                // The grouping workspace depends on the kernels of this rank.
+                RankBinding bind(device, r);
                 const std::size_t kept = peer_elastic(r) ? std::size_t(kept_tokens) : n;
                 return n * routes * latent * sizeof(B) + input_bytes(int(n)) +
                        kept * routes * width * sizeof(B) +
@@ -1242,11 +1244,13 @@ struct Core {
     bool lend_peers(std::uint32_t n) {
         const int chunk = int(std::min(n, options.prefill_chunk));
         if (!growing || chunk <= int(kept_tokens)) { return true; }
-        const std::size_t bytes = peer_bytes(chunk), need = bytes + launch_reserve();
         for (std::size_t r = 1; r < peers.size(); ++r) {
             Peer& peer = peers[r];
             if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
             RankBinding bind(device, r);
+            // Size the loan on the GPU that will run the grouped experts. A Turing
+            // peer, for example, also needs row factors after the routing tables.
+            const std::size_t bytes = peer_bytes(chunk), need = bytes + launch_reserve();
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
