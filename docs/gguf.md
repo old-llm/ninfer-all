@@ -7,13 +7,16 @@ each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchan
 [weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
-([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)).
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), and a Muse Glimmer 1.5 GGUF with
+`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)).
 
 ## Formats
 
-Twenty-one block types: the fifteen llama.cpp writes for dense models, `Q8_0`, `Q2_K`, `Q3_K`,
-`Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`,
-`IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`, which the Flash-Next releases use; `MXFP4`, the
+Every block type llama.cpp multiplies has a kernel or an exact conversion. Twenty-four are stored as
+they are: `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`,
+`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL` and `IQ4_XS`; `Q2_0`, `Q4_0` and `Q5_0`; `Q4_1` and `Q5_1`,
+which hold an offset beside the scale (llama.cpp's Q4_1 files, and tensors of many Q4_0, Q4_K_M and
+smaller files whose importance ratings are high); `Q1_0`, one sign bit a value; `MXFP4`, the
 routed experts of DeepSeek-V4.1's DSpark GGUF drafter; and `NVFP4` (64 values in four groups of
 16 E2M1 codes with a UE4M3 scale each), the routed experts of the [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html) NVFP4 releases;
 and PrismML's `PTQ1_0` (128 ternary values in 28 bytes, five base-3 digits a byte and one binary16
@@ -22,19 +25,51 @@ dense products only; stored as the `gguf_*` formats of the `gguf_blocks_v1` layo
 ([tensor formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats),
 [storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#6-gguf_blocks_v1)). A projection may mix types:
 the parts of a fused projection that share a type are multiplied together, the others one by one
-against the same activation. A dense release's untied BF16 output head is stored and multiplied as
-BF16.
+against the same activation. A layer's gate and up matrices, dense, shared or routed, may have
+different types too: routed experts whose types differ are stored as two banks (`gate` and `up`) in
+place of the joined `gate_up` one, and run as two products whose result has the joined product's
+bits.
+
+`BF16`, `F16` and `F32` matrices, routed-expert banks included, are stored as BF16 words and
+multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with a value that BF16
+does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
+A token table may have any stored type: its rows are decoded as they are read.
+
+The converter reads three more types as another one that holds the same values, bit for bit:
+
+| GGUF type | Stored as | Why the values are the same |
+|---|---|---|
+| `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
+| `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
+| `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
+
+Agention's six trellis types, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6` and `TQP7` (1.625 to 3.625 bits a
+value), hold the routed experts of its Gyro releases of Qwen3.8-Flash-Next ([Gyro
+GGUFs](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). They are stored as they are and run in routed experts
+only, on the vector and the matrix kernels and the CPU.
+
+An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
+bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.
+The products apply it in FP32: a matrix's to its sums before the epilogue, an expert's gate and up
+factors before SwiGLU and its down factor with the route weight. The recipes of the other families
+stop at a factor other than 1.
+
+`Q8_1`, `Q8_K`, `I16` and `F64` tensors stop the conversion with their name: llama.cpp has no product
+for weights of these types. A format being supported does not add a model architecture: the GGUF must
+be of a [supported model](https://iamwavecut.github.io/ninfer-all/docs/models.html).
 
 ## Products
 
 Every product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
 values, as llama.cpp does, and accumulates in FP32; the weights' represented values are exactly
 those of `ggml-quants.c`. The vector kernel stores both in binary16, as does the matrix kernel for
-the types whose products read the sum (Q4_K, Q5_K and IQ1_S among them): a 32-value block whose
+the types whose products read the sum (Q4_K, Q5_K, Q4_1, Q5_1 and IQ1_S among them): a 32-value block whose
 largest magnitude passes 127 × 65,504 (about 8.3 million) overflows such a scale, and one whose sum
 passes 65,504 overflows the sum. Flint's routed SwiGLU
 products reach the second limit, so its executor scales them ([F16 activation
-sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)).
+sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sums)). With
+[`--gguf-shared-scales`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#shared-activation-scales) (lossy, off by default) the 128 values of a block share one scale in
+dense products of more than 64 columns.
 
 - **Up to eight columns** (decode, speculative verification, small batches; `PTQ1_0` up to 20 on
   sm_80 and newer), the vector kernel
@@ -98,6 +133,10 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
   slice's dot is an exact integer in both kernels, and within a kernel a column's sum does not
   depend on the other columns; the two kernels add a row's blocks in different orders, so a
   verification call's sums may differ from a decode call's in their last bits.
+  On sm_80 and newer, the device profile can select `gguf_vector/ptq1_0` for one to 20 columns. Its
+  `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
+  cores use a register ring for one tile and shared memory for two or three. Both schedules
+  keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows
@@ -128,7 +167,52 @@ sums](https://iamwavecut.github.io/ninfer-all/docs/flint.html#f16-activation-sum
 - **More columns** (prompts) take llama.cpp's integer tensor-core kernel (`mul_mat_q`, vendored
   in `third_party/ggml-quants` under its MIT license with the changes its `README.ninfer.md`
   lists) with its Ampere tile table; `PTQ1_0` takes it with a tile loader that expands each
-  block to int8 values -1, 0 and 1 and its scale, as `Q2_0`'s does. `IQ1_M` has no such kernel for
+  block to int8 values -1, 0 and 1 and reads the scale from its last word in the same pass.
+  The four 32-value products share one scale on tensor cores. DP4A keeps four copies.
+  Each product applies the weight scale before the activation scale. For `Q2_K`, `Q3_K`, `IQ1_S`,
+  `IQ1_M`, `IQ2_*` and `IQ3_*` a block starts the loads of its next weights while it multiplies the
+  current ones, at the tile widths and architectures where that measured faster, and looks up the
+  codebooks of the `IQ` formats in shared memory. The sums keep their bits. An `IQ3_XXS` matrix of
+  39,936 rows and 6,656 columns (Muse Glimmer's gate and up), µs without and with this form,
+  December 22, 2026:
+
+  | GPU | 16 tokens | 1,024 tokens |
+  |---|---:|---:|
+  | RTX 5090 | 133, 91 | 1,668, 1,455 |
+  | RTX 4090 | 231, 180 | 2,323, 2,099 |
+  | RTX 3090 | 304, 244 | 5,271, 4,920 |
+  | RTX 2080 Ti | 563, 475 | 10,400, 9,400 |
+  | Tesla V100 | 504, 450 | 15,214, 14,420 |
+  | Tesla P40 | 1,110, 998 | — |
+
+  Muse Glimmer IQ3_XXS with 15 DFlash2 drafts a round and `--no-draft-probes`, greedy, tok/s without
+  and with it, the replies the same:
+
+  | GPU | C++ queue | Recurrence | Story | 8,191-token summary | First token of it, s |
+  |---|---:|---:|---:|---:|---:|
+  | RTX 5090, 575 W | 225.5, 253.0 | 470.2, 528.1 | 111.6, 125.5 | 141.8, 157.5 | 1.98, 1.91 |
+  | RTX 4090, 450 W | 176.8, 202.7 | 279.6, 321.1 | 78.3, 90.2 | 90.4, 102.5 | 2.47, 2.35 |
+  | RTX 3090, 350 W | 100.0, 111.9 | 185.5, 207.5 | 46.6, 52.4 | 54.3, 59.6 | 6.00, 5.71 |
+
+  Rounds of up to eight rows take the vector kernels and kept their speed.
+
+  On the RTX 30 series and the other `sm_86` cards a dense product whose columns leave 1 to 64 past
+  whole 128-column tiles computes the rest in a second launch with a narrower tile, where the matrix
+  is large enough (24 million weights for up to 32 columns, 80 million above). Products of 39,936
+  by 6,656 on an RTX 3090, December 23, 2026, µs without and with it:
+
+  | Format | 129 columns | 160 columns | 192 columns |
+  |---|---:|---:|---:|
+  | `IQ3_XXS` | 1,148, 791 | 1,074, 905 | 1,084, 973 |
+  | `IQ2_S` | 1,363, 946 | 1,365, 998 | 1,378, 1,114 |
+  | `Q4_K` | 1,201, 869 | — | 1,206, 1,007 |
+
+  Muse Glimmer IQ3_XXS there reached the first token of a 169-token prompt in 0.182 s instead of
+  0.203; prompts of 225, 4,066 and 63,994 tokens kept their time within 2%. An RTX 4090 gained in few
+  formats and lost up to 34% in `Q8_0`, so other architectures keep one launch. The sums may differ
+  in their last bits from one launch's.
+
+  `IQ1_M` has no such kernel for
   dense matrices, whose products of up to 64 columns take the vector kernel in groups of eight and
   wider ones dequantize to BF16 and run cuBLAS. A dense matrix of any format whose rows are no whole
   number of the kernel's 128-row tiles (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
@@ -261,3 +345,27 @@ less than plain decode because the i-quants cost more arithmetic per byte than t
 groups, and every extra column adds its own dot products; DFlash2's six-token verification is
 where the two meet.
 
+### PTQ1_0 matrix products
+
+The tile loader reads the scale and expands the ternary digits in one pass. The table compares
+the throughput of the dense matrix kernel with the two-pass loader in `98f99ac00`. Each result
+uses the timings of the tile loop that the card's
+[profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) selects.
+
+The five matrices have 5120×17408, 10240×5120, 6144×5120, 5120×6144 and 34816×5120 weights
+(rows × inputs) with 24, 32, 64, 256 and 512 columns each. The last matrix holds both gate and up
+weights. The measurements start with packed weights and quantized activations and end with FP32
+products, before the gate activation. Each run takes the median of 19 CUDA event times after
+writing 192 MiB before each product. The ratio uses the sum of the two times per version in
+A, B, B, A order. Each card ran Linux and CUDA 12.9, except the RTX 5090 with CUDA 13.1.
+All output checksums matched on each card. These figures apply to the kernel alone.
+
+| GPU | Limit | Median change | Range | Slower out of 25 |
+|---|---:|---:|---:|---:|
+| Tesla P100 SXM2 | 300 W | +5.24% | +4.47% to +38.69% | 0 |
+| Tesla P40 | 250 W | +5.13% | −2.33% to +16.91% | 1 |
+| Tesla V100 SXM2 | 300 W | +1.09% | −0.85% to +9.49% | 4 |
+| RTX 2080 Ti | 260 W | +16.60% | +3.31% to +53.02% | 0 |
+| A100 PCIe 40 GB | 350 W | +5.32% | +3.30% to +20.45% | 0 |
+| RTX 3060 | 170 W | +2.94% | −0.53% to +13.96% | 8 |
+| RTX 5090 | 600 W | +14.25% | +4.60% to +36.85% | 0 |

@@ -4,6 +4,7 @@
 // occurrence is the one continued unless the sequence is already copying another, that a stale copy
 // source falls back to the scan, and that a proposal never runs off the end of the ledger.
 
+#include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 
 #include <cstddef>
@@ -28,6 +29,25 @@ void continues_the_earlier_occurrence() {
     // The earlier "1 2" was followed by "3 4", then by the tail itself.
     require(lookup_draft(ledger, 2, 4, out, lag) == 4, "expected four drafts");
     require(out[0] == 3 && out[1] == 4 && out[2] == 1 && out[3] == 2, "wrong continuation");
+}
+
+void extends_only_strong_matches_in_committed_history() {
+    const std::vector<TokenId> history{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+                                       1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 77, 78,
+                                       1, 2, 3, 4};
+    const std::vector<TokenId> seven{6, 7, 8, 9, 10, 11, 12};
+    auto proposal = seven;
+    extend_copy(history, 5, proposal, 8, 8);
+    require(proposal.size() == 8 && proposal.back() == 77, "latest match and context limit");
+    proposal = seven;
+    extend_copy(history, 0, proposal, 8, 63);
+    require(proposal == seven, "ignored the anchor in a short proposal");
+    extend_copy(history, 5, proposal, 13, 63);
+    require(proposal == seven, "ignored a longer requested n-gram");
+    proposal = {77, 88, 99, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    extend_copy(history, 0, proposal, 8, 63);
+    require(proposal.size() == 21 && proposal[15] == 77 && proposal.back() == 4,
+            "long proposal did not stop at the committed history boundary");
 }
 
 void a_miss_reports_zero() {
@@ -276,14 +296,29 @@ void indexed_proposals_match_the_scan() {
     }
 }
 
+void verification_fits_one_round() {
+    for (unsigned slots = 1; slots <= 64; ++slots) {
+        for (unsigned width = 0; width <= 15; ++width) {
+            const auto rows = verification_rows(slots, width);
+            const auto peak = width ? std::max(width, std::min(slots, 3U)) : 0U;
+            require(rows == peak, "verification storage must follow active requests");
+            for (unsigned n = 1; n <= slots; ++n) {
+                require(n * round_drafts(n, width) <= rows, "a verification round must fit");
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();
         replacement_and_rewind_drop_old_links();
         continues_the_earlier_occurrence();
+        extends_only_strong_matches_in_committed_history();
         a_miss_reports_zero();
         the_most_recent_occurrence_wins();
         a_proposal_never_runs_past_the_ledger();

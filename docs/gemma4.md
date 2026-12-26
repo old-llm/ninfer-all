@@ -31,9 +31,9 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   integer matrix kernels for prompt chunks and other wider calls, the
   expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
   quantization with Q6_K values, Q6_K MLP up projections beside Q4_K gates, Q5_0 or Q8_0 expert
-  down projections) converts and runs the same way, each matrix in its own format: an MLP's gate
-  and up are one parent under the fused kernel where their formats match, and two products where
-  they differ.
+  down projections; Q5_1 down projections in Unsloth's UD-Q4_K_M; BF16 experts in its UD-Q8_K_XL)
+  converts and runs the same way, each matrix in its own format: an MLP's gate and up are one
+  parent under the fused kernel where their formats match, and two products where they differ.
 - **The full-attention cache holds values only.** Those blocks' keys are their values times the
   key norm's gamma, rotated: the cache keeps V (10 KiB per token for the five blocks) and the
   attention derives each key from it as it reads it, with the same rotations the keys were stored
@@ -50,8 +50,8 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   what plain decoding produces. See [below](#speculative-decoding-with-the-assistant). With
   `--gumbel-sampling` a sampled request drafts the assistant's own draws
   ([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)). The 31B also drafts with z-lab-layout DFlash and
-  DSpark drafters converted into its artifact (`--spec dflash`, `--spec dspark`; see
-  [below](#dflash-and-dspark-drafters-for-the-31b)).
+  DSpark drafters converted into its artifact (`--spec dflash`, `--spec dspark`, DSpark's under
+  the same noise with `--gumbel-sampling`; see [below](#dflash-and-dspark-drafters-for-the-31b)).
 - **Images and video.** The release's vision tower (27 blocks of width 1152) turns each picture or
   video frame into soft tokens in the prompt, on the GPU, streamed from pinned host memory, or on
   CPU threads (`--vision-residency`); see [below](#images-and-video).
@@ -301,6 +301,8 @@ and prefix checkpoints read and copy the same planes.
 
 Per sequence, by format: the sliding blocks' rings (twice that with the context cache's checkpoint)
 and the full-attention values per context token. The shared buffers above come on top.
+`ninfer-serve --kv-page-budget N` puts every sequence's full-attention values in one pool of N MiB
+instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
 | `--kv-dtype` | rings, plain | rings, `--spec mtp` | full-attention values per token |
 |---|---:|---:|---:|
@@ -334,7 +336,9 @@ checkpoints, the prompt chunk's derived keys, F16 values and full-attention mask
 for the rest of the workspace and the CUDA graphs. A card without that room (a 16 GB one with the
 assistant or the vision tower) prefills in 1,024- or 512-token chunks instead: the check then keeps
 512 MiB, and the chunk's planned workspace with 320 MiB for the CUDA graphs beside it (256 MiB for
-kernel loading when the graphs are off) must fit what the caches leave.
+kernel loading when the graphs are off) must fit what the caches leave. With host or disk experts
+the full-attention values grow with the sequences, and sequences whose whole contexts do not all fit
+share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)): eight of 262,144 positions start on an RTX 4090.
 
 ### Quality and speed
 
@@ -484,8 +488,12 @@ components ([DFlash](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dfl
 `--spec dspark --draft-tokens N` (1 to 7) drafts with one of them in the assistant's place, and
 the output stays the one plain decoding gives. Both drafters have five layers over six of the
 target's 60 blocks and draft from one forward pass a round; `dspark` adds a Markov head that
-conditions each draft on the previous one. Converting the heretic 31B in mradermacher's i1-IQ4_XS
-GGUF with manateelazycat's heretic DFlash drafter and Hikari07jp's DSpark drafter (trained on the
+conditions each draft on the previous one. With `--gumbel-sampling` a sampled request's DSpark
+draft is the drafter's draw among its 16 candidates under the target's keyed noise, after the
+request's top-k, top-p and min-p cut them
+([coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding));
+DFlash, which has no such head, drafts each column's best candidate. Converting the heretic 31B in
+mradermacher's i1-IQ4_XS GGUF with manateelazycat's heretic DFlash drafter and Hikari07jp's DSpark drafter (trained on the
 original 31B). The heretic release's chat template is an older copy of Google's, without its
 fixes for tool-calling turns, so the template comes from the 31B release:
 
@@ -515,9 +523,10 @@ ninfer models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer --prompt "..
 The conversion takes 87 seconds and writes one 18.9 GiB file, published as
 [WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-all):
 the GGUF's blocks as stored and each drafter's projections as Q8_G32 rows (1.5 GiB each). A run
-loads only the drafter it names: the weights take 15.6 GiB on the GPU without one, 17.1 GiB with
-DFlash and 17.3 GiB with DSpark (its Markov tables), and the drafter's rings, features and
-workspace 245 MiB at `--max-context 4096`.
+loads only the drafter it names: the weights take 15.6 GiB on the GPU without one and 17.1 GiB with
+DFlash or DSpark, whose Markov tables, of which a round reads its anchors' and candidates' rows, stay
+in 256 MiB of pinned host memory that the GPU reads; the drafter's rings, features and workspace
+take 245 MiB at `--max-context 4096`.
 
 Five greedy answers of up to 256 tokens from the `ninfer` CLI on an RTX 3090 (`--no-thinking
 --max-context 4096`, a CUDA 13.4 build); every speculative answer is byte for byte the plain one:
@@ -690,6 +699,9 @@ The device tower multiplies BF16 matrices by BF16 inputs into FP32 results over 
 the streamed tower gives the same soft tokens bit for bit. The CPU tower computes in FP32
 throughout. One encode runs at a time per process.
 
+On the GPU the input patches and the final soft tokens share a buffer. Pooling reuses space from
+the last transformer block. This applies to resident and streamed weights.
+
 Encoding time on an RTX 3090, the `cpu` residency on the same host's 4-core i3-12100F (AVX2); a
 request's `vision` time in the request log, after the server's warm-up:
 
@@ -713,9 +725,9 @@ with the resident kernels and outputs (top-8 GeGLU, the 704-wide middle, the den
 sandwich norms) on the GPU, except the share of decode and verification misses that CPU threads
 compute (the CPU share below). A 12 GB card runs the model this way; the GPU holds 1.7 GiB of other
 weights instead of 13.7 GiB. Host experts the pinned block cannot hold (`--expert-host-mib`, or a
-host that cannot pin them all, such as Windows past about half its RAM) are read from the
-artifact's files as disk experts are, with the same results; by the routing profile they are the
-rarest ones.
+host that cannot pin them all, such as Windows past about half its RAM) are copied from locked
+host memory while it holds them (`--expert-locked-mib`) and past that read from the artifact's files
+as disk experts are, with the same results; by the routing profile they are the rarest ones.
 
 ```sh
 ninfer /models/gemma4.ninfer --expert-residency host
@@ -736,7 +748,9 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
   a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
   else the slot of its least routed expert the call does not route, and stays there for later
-  calls; the next prompt chunk reads those slots as misses and takes back the bank it fills.
+  calls. The next prompt chunk reads those slots as misses and takes back the bank it fills.
+  When a call routes every expert without CPU operands and the engine has seen the next layer
+  in an earlier pass, it also takes back the other bank to start that layer's transfers.
 - **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
   four or two, within `--max-context`, block by block: every chunk of the span passes a block
   before any passes the next, so the block's bank is filled once for the span while the next
@@ -776,8 +790,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share) describes the arithmetic),
-  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
-  IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
+  so outputs do not depend on the split. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
+  Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
   products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
   rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
   when its experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix

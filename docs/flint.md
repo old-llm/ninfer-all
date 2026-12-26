@@ -34,9 +34,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
-  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions) (a choice of at most 26 options and a box grid of
-  at most 26 values: the tokenizer groups up to three digits into one token, so a two-digit label
-  cannot be read a digit at a time;
+  [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)
+  (wide choices use letter-digit codes when the tokenizer groups digits,
   [how the labels move](#rounding-with-the-pass)), structured output, streaming, causal scoring
   (`ninfer-perplexity`), and the model's GLM-4.7 tool calls
   (`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`) returned as
@@ -118,9 +117,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   artifact's files, with a device cache and a CPU share of decode misses
   ([below](#expert-residency)).
 
-Not built for this family: the `--kv-dtype` formats other than `bf16`, `fp16`, `int8`, `rk8v4`
-and `rk4v4`, MTP, DFlash
-and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
+Not built for this family: `--kv-dtype bf16p` (its packing keeps BF16 values, and the cache holds
+F16 ones; [KV cache](#kv-cache)), MTP, DFlash and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
 full-attention blocks have no rotation to scale), strict tool arguments and structured output beside
 tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), pipeline
 stages, and of the context cache the shared paged KV pool, whose options the server refuses at
@@ -160,6 +158,16 @@ blocks), the dense MLPs, token table and head in Q8_0, the shared experts in Q8_
 IQ4_XS, the routed experts' [gate; up] banks in IQ4_XS, Q5_K, Q4_K or IQ3_S and their down banks
 in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
 
+Other GGUFs of the model convert the same way in any block type, BF16 included
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). bartowski's IQ2_XXS stores the gate and up rows of 11 blocks'
+routed experts and of 23 blocks' shared ones in different types; the artifact then keeps them as
+matrices of their own (12,034,598,656 bytes). Recursive's own NVFP4 GGUF stores beside each matrix,
+and beside each expert's three, a factor that its products are multiplied by. The artifact
+(22,917,917,440 bytes) keeps the matrices' factors in the text config (`matrix_multipliers`) and the
+experts' as an FP32 `moe/expert_scales` row of gate, up and down factors, which the kernels, the CPU
+share and expert parallelism apply. A GGUF with fewer experts per block than the release (a pruned
+one, up to 256) converts with its own count.
+
 ## Running
 
 To change the number of routed experts per token, see
@@ -185,6 +193,23 @@ holds. With `--expert-residency host` the GPU keeps 1.9 GiB of weights, two laye
 cache of as many experts as fit, and the host pins 21.5 GiB for the routed experts; `disk` reads
 them from the artifact through the OS page cache and pins 137 MiB of transfer buffers.
 
+### Expert workspace
+
+Gate/up and down use the same storage for their quantized inputs. Down also
+reuses the FP32 product buffer once the middle operation has consumed gate/up.
+The output head can use the expert workspace after the last block.
+
+On a 575 W RTX 5090 (Linux, CUDA 13.4.92, PCIe 5 ×16), the UD-Q4_K_XL
+executor workspace fell from 609 to 517 MiB with device experts and from
+705 to 613 MiB with host or disk experts. The latter figures exclude the
+layer banks and 8,192 MiB expert cache. One slot used 8,192 context tokens,
+2,048-token prompt chunks and 2,282 input tokens. With greedy sampling and
+no drafts, all three placements gave the same 64 output IDs. At
+`--expert-dma-share 1` the host runs took 297–298 ms for the prompt with
+either layout. Disk prompt time ranged from 690 ms to 6.4 s, including the
+first read. The change saves workspace. Disk latency depends on the state
+of the OS page cache.
+
 ## KV cache
 
 Flint keeps its KV cache in F16 unless `--kv-dtype` names a quantized format; `bf16`, the default,
@@ -192,13 +217,21 @@ and `fp16` both select F16. `int8` (int8 codes over one FP16 scale per 64 values
 same keys, and values as packed int4 over one scale per 32) and `rk4v4` (4-bit Lloyd-Max keys over
 the same values) store the 14 full-attention blocks, the part of the cache that grows with the
 context, in planes of codes and scales: a token's K and V there take 14.4, 11.2 and 7.7 KiB instead
-of F16's 28 KiB. The full blocks carry no rotary positions, so `rk4v4` rotates its keys: a key row
-is stored as H k / 8, H the 128-point Sylvester-Hadamard matrix, and the attention turns its queries
-by H / 16, which leaves every score as it was. Rotation lowered `rk4v4`'s mean NLL from 2.976107 to
+of F16's 28 KiB. So do `fp8` (E4M3 keys and values over one FP16 scale a row, 14.2 KiB), `mxfp8`
+(E4M3 over a power-of-two scale per 32 values, 14.4 KiB), `k8v4` (those E4M3 keys over NVFP4
+values: E2M1 codes over an E4M3 scale per 16, 11.0 KiB), `nvfp4` (NVFP4 keys and values, 7.9 KiB),
+`rk4v4-e8` (E8-lattice INT4 keys over the int4 values, 7.7 KiB) and `rk2v4-e8` (E8 root-code keys,
+2 bits a value, over the same values, 5.9 KiB). The full blocks carry no rotary positions, so
+`rk4v4` and the E8 keys rotate: a key row is stored as H k / 8, H the 128-point Sylvester-Hadamard
+matrix, and the attention turns its queries by H / 16, which leaves every score as it was. Rotation lowered `rk4v4`'s mean NLL from 2.976107 to
 2.954204 over 61,623 tokens (from 2.990424 to 2.965850 over 8,798) and raised `rk8v4`'s from
 2.959716 to 2.962335 over 61,623 tokens (it lowered it from 2.967644 to 2.964361 over 8,798), so
 `rk8v4` stores its int8 keys as they are. Values are never rotated. The sliding blocks' rings of 768
-positions and a DSpine drafter's caches stay F16: a ring does not grow with the context.
+positions and a DSpine drafter's caches stay F16: a ring does not grow with the context. With
+`ninfer-serve --kv-page-budget N` the full blocks' caches of every sequence share one pool of N MiB
+instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+Without a budget and with host or disk experts, sequences whose whole contexts do not all fit share
+the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)): eight of 131,072 positions start on an RTX 4090.
 
 Decode reads the planes in its key-tile loader, which holds the next tile in registers as its stored
 codes and scales and decodes it as it enters shared memory, so the loads overlap the current tile's
@@ -230,15 +263,31 @@ stride. That the quantized formats score below F16 is this text's spread, not a 
 tokens the planes decode 3-7% slower than F16, and the staging buffer adds 80 MiB of workspace at
 40,960 tokens (805 against 725 MiB).
 
+On an RTX 5090 with device experts, the plane formats decode 8-13% faster than F16 and prefill at
+its rate. `rk2v4-e8` raises the mean NLL by 1.7-2.8%, `nvfp4` by up to 0.88% over 8,798 tokens and
+0.20% over 61,623, the others by at most 0.19%:
+
+| `--kv-dtype` | KV at 65,536 | Mean NLL, 8,798 tokens | Mean NLL, 61,623 tokens | 3,891-token prompt: prefill, decode | 63,198-token prompt: first token, prefill, decode |
+|---|---:|---:|---:|---:|---:|
+| `bf16` (F16) | 1,857 MiB | 2.958411 | 2.961401 | 21.1k, 431.4 tok/s | 4.5 s, 14.0k, 300.9 tok/s |
+| `fp8` | 972 MiB | 2.956339 (−0.07%) | 2.962073 (+0.02%) | 21.1k, 485.5 tok/s | 4.5 s, 14.0k, 336.9 tok/s |
+| `mxfp8` | 986 MiB | 2.964042 (+0.19%) | 2.962281 (+0.03%) | 21.1k, 484.6 tok/s | 4.4 s, 14.5k, 332.4 tok/s |
+| `k8v4` | 768 MiB | 2.962083 (+0.12%) | 2.962673 (+0.04%) | 21.1k, 486.5 tok/s | 4.4 s, 14.2k, 340.1 tok/s |
+| `nvfp4` | 564 MiB | 2.984373 (+0.88%) | 2.967412 (+0.20%) | 21.1k, 486.2 tok/s | 4.4 s, 14.5k, 340.4 tok/s |
+| `rk4v4-e8` | 550 MiB | 2.948856 (−0.32%) | 2.960919 (−0.02%) | 21.1k, 481.9 tok/s | 4.5 s, 14.1k, 337.5 tok/s |
+| `rk2v4-e8` | 437 MiB | 3.040046 (+2.76%) | 3.012957 (+1.74%) | 21.0k, 476.0 tok/s | 4.5 s, 14.1k, 325.9 tok/s |
+
+UD-Q4_K_XL on an RTX 5090 (575 W), a CUDA 13.4.3 build for `75;80;86;89;120a`, December 19, 2026:
+one greedy `ninfer` request per format with `--max-context 65536 --spec none` and 128 new tokens, and
+the same WikiText scoring as above. This build's F16 NLL differs from the RTX 3090's above, so each
+format is compared with the F16 run of the same build.
+
 `sk4v4`, `sk4v2` and `sk2v2` store the full blocks in trellis-coded pages of 64 tokens
 ([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)): 7.8, 6.0 and 4.3 KiB a
 token. Prompts and decode steps read the pages as they are, without the F16 staging buffer.
 
-Not built for Flint: `fp8` and `k8v4`, which `rk8v4` beats on size, speed and quality together on
-the Qwen models ([CLI](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); `nvfp4`, 144 bytes per 128-value row against
-`rk4v4`'s 140 at a higher perplexity there; `rk4v4-e8`, `rk4v4`'s size with a per-value error no
-better than plain int4; `rk2v4-e8`, whose niche is a 1,048,576-token context; `bf16p`, whose packing
-covers 256-value rows; and `mxfp8`, Inkling 2's trained format.
+`bf16p` is refused: it packs BF16 values, and Flint's cache holds F16 values, which the packing
+would not keep.
 
 ## Prefix reuse
 
@@ -315,6 +364,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
+Recursive's NVFP4 build beside UD-Q4_K_XL on an RTX 4090 (450 W, driver 620.73, CUDA 13.4),
+December 23, 2026: one greedy request through `ninfer`, F16 KV but for the row marked INT8, 256
+tokens after a prompt of Wikipedia text, one run a cell; the first token is the prompt over its
+rate. The builds write different texts. NVFP4 is 22.9 GB, so its experts fit a 24 GB card beside a
+short context, or beside 65,536 tokens with `--kv-dtype int8 --prefill-chunk 1024`; UD-Q4_K_XL's do
+not.
+
+| Build | Experts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| UD-Q4_K_XL | host | 4,064 | 0.23 s | 17,300 tok/s | 202.1 tok/s |
+| NVFP4 | host | 4,064 | 0.23 s | 17,400 tok/s | 262.4 tok/s |
+| NVFP4 | device, `--max-context 8192` | 4,064 | 0.25 s | 16,300 tok/s | 367.2 tok/s |
+| UD-Q4_K_XL | host | 63,974 | 6.1 s | 10,500 tok/s | 143.0 tok/s |
+| NVFP4 | host | 63,974 | 6.2 s | 10,400 tok/s | 171.6 tok/s |
+| NVFP4 | device, INT8 KV | 63,974 | 8.6 s | 7,450 tok/s | 210.1 tok/s |
+
 - **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
   5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain
@@ -352,6 +417,12 @@ repetitions, the first having spread ±22%.
   score alike: 15.270 against llama.cpp's 15.195 (+0.49%); per window the mean NLL differs by
   -0.012 to +0.022 nats. On 40 KB, device, host and disk experts give the same perplexity,
   19.560887.
+- **Recursive's NVFP4 GGUF.** On 100 KB of WikiText over ten 2,048-token windows (RTX 4090, 1,024
+  tokens scored in each) the mean NLL is 2.8409 against llama.cpp's 2.8358 on the same file. Device,
+  host and disk experts give the same perplexity to the last digit, and the same greedy answer comes
+  from device experts, host experts with the GPU alone or with a 0.3 CPU share, disk experts and two
+  tensor-parallel ranks. `ninfer_linear_gguf_multiplier_test` checks the factors on the vector,
+  matrix, SwiGLU and grouped expert kernels.
 - **Branched reads and sequences.** `ninfer_flint_branches_real_test` (with
   `NINFER_FLINT_ARTIFACT`; `NINFER_FLINT_EXPERTS=host` or `disk` on a 24 GB card) checks that a
   branch alone reads bit for bit as a plain chunk of its tokens; that beside another branch, first

@@ -220,8 +220,7 @@ def validate(gguf: GGUFFile) -> None:
         )
         if info.shape != shape or not accepted:
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
-    end = max(info.offset + info.nbytes for info in gguf.tensors.values())
-    if gguf.data_bytes_available < end:
+    if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
 
 
@@ -351,7 +350,7 @@ def ptq1_source(
 
     from .gguf_blocks import block_source
 
-    return block_source(gguf, tensor, shape, select)
+    return block_source(gguf, tensor, shape, select, rotated=True)
 
 
 def control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:

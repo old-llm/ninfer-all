@@ -74,12 +74,46 @@ enum class QType : std::uint16_t {
     // exponent bits are stored there (bits 9-15) with the value's index (bits 0-8).
     BF16_C12_G256 = 36,
     BF16_C12_G320 = 37,
+    // 128 low-nibble-first bytes followed by a binary16 scale and a fractional offset.
+    // The represented value is BF16((code + offset) * scale), with both operations in FP32.
+    FRACTIONAL_Q4_G256 = 38,
+    // Transpose each 4 x 4 array of code bytes for one K32 MMA fragment.
+    FRACTIONAL_Q4_G256_MMA = 39,
+    // One bit a value over {-1, +1} times one binary16 d per 128 columns (ggml's Q1_0, GgufBlocks):
+    // d, then 16 bytes, value j bit j % 8 of byte j / 8, set for +d.
+    GGUF_Q1_0 = 40,
+    // ggml's Q4_1 and Q5_1 (GgufBlocks), 32 values code * d + m of unsigned 4- and 5-bit codes: the
+    // binary16 d and m, (Q5_1: a word whose bit j is value j's fifth bit,) 16 bytes, value j < 16 the
+    // low nibble of byte j, value j + 16 its high nibble.
+    GGUF_Q4_1 = 41,
+    GGUF_Q5_1 = 42,
+    // Agention's trellis types (its llama.cpp fork, GgufBlocks), 128 values of one binary16 d: d, then a
+    // circular bit stream of 32 steps of four values (TQ2_T 8 bits a step, TQK6 6, TQK7 7) or of 64
+    // steps of two (TQP5, TQP6, TQP7: 5, 6, 7 bits). A step's low 15 state bits hash to one or two
+    // points of a fixed codebook of 2048 int8 pairs (ggml-common.h's tq_lut_i8), a pair of values each.
+    // Routed experts only.
+    GGUF_TQ2_T = 43,
+    GGUF_TQK6  = 44,
+    GGUF_TQK7  = 45,
+    GGUF_TQP5  = 46,
+    GGUF_TQP6  = 47,
+    GGUF_TQP7  = 48,
 };
+
+[[nodiscard]] constexpr bool is_fractional_q4(QType q) {
+    return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;
+}
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0;
+           format == QType::GGUF_PTQ1_0 ||
+           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_TQP7);
+}
+
+// Agention's trellis types, whose expert rows multiply a rotated input (ops::GgufMoeWeights::rotation).
+[[nodiscard]] constexpr bool is_gguf_trellis(QType format) {
+    return format >= QType::GGUF_TQ2_T && format <= QType::GGUF_TQP7;
 }
 
 struct GgufBlockShape {
@@ -114,17 +148,26 @@ struct GgufBlockShape {
     case QType::GGUF_MXFP4: return {32, 17};
     case QType::GGUF_NVFP4: return {64, 36};
     case QType::GGUF_PTQ1_0: return {128, 28};
+    case QType::GGUF_Q1_0: return {128, 18};
+    case QType::GGUF_Q4_1: return {32, 20};
+    case QType::GGUF_Q5_1: return {32, 24};
+    case QType::GGUF_TQ2_T: return {128, 34};
+    case QType::GGUF_TQK6: return {128, 26};
+    case QType::GGUF_TQK7: return {128, 30};
+    case QType::GGUF_TQP5: return {128, 42};
+    case QType::GGUF_TQP6: return {128, 50};
+    case QType::GGUF_TQP7: return {128, 58};
     default: return {};
     }
 }
 
-struct CodedBf16BlockShape {
+struct RowBlockShape {
     int elements = 0;
     int bytes    = 0;
 };
 
 // The blocks of BF16_C12_*; {0, 0} for every other format.
-[[nodiscard]] constexpr CodedBf16BlockShape coded_bf16_block_shape(QType format) {
+[[nodiscard]] constexpr RowBlockShape coded_bf16_block_shape(QType format) {
     switch (format) {
     case QType::BF16_C12_G256:
         return {256, 400};

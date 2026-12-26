@@ -76,7 +76,17 @@ LoopWeights bind_loop(Bindings& b, const TextConfig& c) {
         const std::string p = "entry/" + std::to_string(slot) + "/";
         out.entries.push_back({fp32(p + "state_gate", {width}), fp32(p + "mix_gate", {width}),
                                fp32(p + "down", {loop.entry_rank, 2 * h}),
-                               fp32(p + "up", {h, loop.entry_rank})});
+                               fp32(p + "up", {h, loop.entry_rank}), std::nullopt, std::nullopt});
+        if (loop.horizon) {
+            const std::uint64_t rows = loop.horizon_rows(slot);
+            out.entries.back().state_gate_remaining =
+                fp32(p + "state_gate_remaining", {rows, width});
+            out.entries.back().mix_gate_remaining = fp32(p + "mix_gate_remaining", {rows, width});
+        }
+    }
+    if (loop.halting) {
+        out.halt = LoopHaltWeights{fp32("halt/weight", {h}), fp32("halt/streams", {c.hc_mult}),
+                                   fp32("halt/bias", {1})};
     }
     // An update the artifact stores: down [rank, inputs], up [outputs, rank].
     const auto lora = [&](const std::string& name, std::uint64_t inputs,
@@ -243,13 +253,19 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                       std::uint64_t experts,
                                       artifact::Residency residency = artifact::Residency::Device) {
         const std::string m = p + "moe/";
-        layer.moe.gate_up = b.parameter(m + "gate_up", {experts * 2 * w, h}, {m + "input"}, {},
-                                        residency);
+        const bool split    = split_expert_banks(binder, m);
+        layer.moe.gate_up =
+            b.parameter(m + (split ? "gate" : "gate_up"), {experts * (split ? 1 : 2) * w, h},
+                        {m + "input"}, {}, residency);
+        if (split) {
+            layer.moe.up = b.parameter(m + "up", {experts * w, h}, {m + "input"}, {}, residency);
+        }
         layer.moe.down    = b.parameter(m + "down", {experts * h, w}, {m + "product"}, {},
                                         residency);
         if (residency == artifact::Residency::Device) {
             tail(b, *layer.moe.down);
             tail(b, *layer.moe.gate_up);
+            if (split) { tail(b, *layer.moe.up); }
         }
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -275,18 +291,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-            expert_references.push_back({
-                binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                binder.parameter(m + "down", {e * h, w}, residency)});
-            // Uses still belong to the family contract, even without a resident operand.
-            for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                    std::pair{m + "down", m + "product"}}) {
-                const auto& contract = binder.use(use.first, use.second);
-                if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                    throw artifact::ArtifactError(use.first +
-                        ": streamed GGUF experts require an activation policy and no auxiliaries");
-                }
-            }
+            expert_references.push_back(
+                expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
         } else {
             resident_experts(layer, p, e);
         }
@@ -325,7 +331,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         drafter.tap_norm         = b.direct("dspark/tap_norm", {h}, QType::FP32);
         drafter.final_norm       = b.direct("dspark/final_norm", {h}, QType::FP32);
-        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank});
+        // A step reads one row of the Markov embedding (the predecessor's) and the whole head:
+        // the embedding stays in mapped host memory, the head on the device.
+        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank},
+                                            QType::BF16, artifact::Residency::Mapped);
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;
@@ -428,6 +437,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.base_artifact_id = reader.base_artifact_id();
     info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
@@ -441,6 +451,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .later_pins_bytes     = options.expert_pinning.later_pins_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),

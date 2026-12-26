@@ -63,14 +63,13 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import (GGML_MXFP4, bf16_source, block_source, dequantize_blocks,
-                          mxfp4_as_q8_0)
+from .gguf_blocks import (GGML_MXFP4, dequantize_blocks, matrix_source, mxfp4_as_q8_0,
+                          with_stored_experts)
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .resources import _dump_json, token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .sources.safetensors import SafetensorsSource, tensor_source
-from .ternary import rows
 
 ARCHITECTURES = ("Inkling2LoopForConditionalGeneration",)
 TEXT_ARCHITECTURE = "Inkling2ForCausalLM"
@@ -394,16 +393,9 @@ def _expert_banks(gguf: GGUFFile, gate_up: str, gate_up_shape: tuple[int, int], 
 def _matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
     """A matrix as stored: ggml block rows (encoded), or BF16 words (values, no read_encoded)."""
 
-    info = gguf.info(tensor)
-    if info.type_id not in GGUF_FORMATS_BY_TYPE and info.type_id != TYPE_BF16:
-        raise ValueError(f"{tensor}: expected ggml block rows or BF16, found {info.type_name}")
-    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
-    if stored != shape:
-        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    if info.type_id == TYPE_BF16:
-        return bf16_source(gguf, tensor, shape)
-    source = block_source(gguf, tensor, shape, rows())
-    if info.type_id != GGML_MXFP4:
+    # The experts' factors are parameters of their own (gate_up_scale, down_scale).
+    source = matrix_source(gguf, tensor, shape, scaled=tensor.endswith("_exps.weight"))
+    if gguf.info(tensor).type_id != GGML_MXFP4:
         return source
 
     # The expert products have no MXFP4 kernel (UD-Q2_K_XL stores one down bank so): the same
@@ -684,6 +676,9 @@ def build_model(base, gguf: GGUFFile, *, vision: GGUFFile | None = None,
     from .model import Model, Parameter
 
     config = text_config(base.config)
+    arch = gguf.kv.get("general.architecture")
+    config = with_stored_experts(config, gguf, f"{arch}.expert_count", "n_routed_experts",
+                                 "num_experts_per_tok")
     validate(gguf, config)
     config = gguf_reals(gguf, config)
     h, vocab = config["hidden_size"], config["vocab_size"]

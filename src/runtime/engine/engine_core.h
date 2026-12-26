@@ -21,6 +21,7 @@
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
+#include "runtime/engine/numerical_failure.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "text/structured_output.h"
@@ -1571,6 +1572,7 @@ private:
         result.prompt                  = request->prompt_summary;
         result.generated_token_ids     = std::move(request->generated);
         result.content_logprobs        = std::move(request->content_logprobs);
+        result.prompt_logprobs         = std::move(request->prompt_logprobs);
         result.branches                = std::move(request->branch_results);
         result.content                 = std::move(request->content);
         result.reasoning               = std::move(request->reasoning);
@@ -2089,12 +2091,17 @@ private:
                         throw runtime::NumericalFault(
                             "the model produced non-finite logits during a context transaction");
                     }
+                    const auto& begin = request->admitted_begin;
+                    const auto context = begin ? numerical_prompt_context(
+                                                     begin->prompt_tokens, begin->reused_prompt_tokens,
+                                                     begin->prefix_reuse_path)
+                                               : std::string("prompt metrics unavailable");
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                        "lane %u request %llu: non-finite logits or a token outside "
-                                       "the vocabulary after %zu generated tokens - ending the "
+                                       "the vocabulary after %zu generated tokens, %s - ending the "
                                        "request",
                                        lane, static_cast<unsigned long long>(request->id),
-                                       request->generated.size());
+                                       request->generated.size(), context.c_str());
                     row_errors[row] = std::make_exception_ptr(RequestError(
                         RequestErrorKind::NumericalFailure,
                         "the model produced non-finite logits while generating"));
@@ -2106,6 +2113,20 @@ private:
                         .cancelled       = true,
                     };
                     finish_reasons[row] = FinishReason::Cancelled;
+                    continue;
+                }
+                if (!decode_round && request->options.execution.prompt_logprobs &&
+                    request->options.execution.requested_output_tokens == 0) {
+                    // A scored prompt without output: its records are the answer, and the token
+                    // its Begin round sampled is not part of it.
+                    (void)request->output.preview_terminal(FinishReason::OutputLimit);
+                    cancelled[row] = true;
+                    decisions[row] = CommitDecision{
+                        .accepted_tokens = 0,
+                        .terminal        = true,
+                        .cancelled       = true,
+                    };
+                    finish_reasons[row] = FinishReason::OutputLimit;
                     continue;
                 }
                 // A round carries records for every row once one of its requests asks; only a
@@ -2253,6 +2274,7 @@ private:
             auto committed = instance_.program->commit(
                 std::move(pending), std::span<const CommitDecision>(decisions.data(), row_count),
                 CommitObservation::ReleasedRowsOnly, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("commit");
             program_call.finish(committed.timing);
             // The commit samples and settles the unit's output, so its time belongs to the unit:
             // a decode round, or the prefill unit that emitted the first token.
@@ -2485,6 +2507,13 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        for (const auto& record : progress.prompt_logprobs) {
+            request->prompt_logprobs.push_back(instance_.frontend.token_logprob(record));
+        }
+        if (progress.complete && request->options.execution.prompt_logprobs &&
+            request->prompt_logprobs.size() != begin.prompt_tokens) {
+            throw std::logic_error("a scored prompt completed without one record per token");
+        }
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }
@@ -2626,17 +2655,18 @@ private:
                                                   std::uint32_t chunks, std::uint32_t overlap,
                                                   Clock::time_point started) {
         if (request.cancelled.load(std::memory_order_acquire)) { return false; }
-        if (admission_check_pending_.load(std::memory_order_acquire) && !materializing_ &&
-            std::any_of(slots_.begin(), slots_.begin() + max_concurrency_,
-                        [](const auto& slot) { return slot == nullptr; })) {
-            return false;
-        }
-        bool waiting = (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
+        bool queued;
         {
             std::lock_guard lock(queue_mutex_);
             if (stopping_) { return false; }
-            waiting = waiting || !pending_.empty();
+            queued = !pending_.empty();
         }
+        if (scheduler_.yield_prefill_for_admission(
+                queued, admission_check_pending_.load(std::memory_order_acquire),
+                materializing_.has_value(), std::span(slots_).first(max_concurrency_))) {
+            return false;
+        }
+        const bool waiting = queued || (scheduler_.prefill_lane_mask() & ~(1ULL << lane)) != 0;
         return chunks < kOverlappedChunksPerStage * overlap ||
                (!waiting && Clock::now() - started < kOverlappedStepTime);
     }
@@ -2714,6 +2744,7 @@ private:
         ProgramCallScope program_call(*this);
         auto progress = instance_.program->advance_prefill(
             *request->sequence, &program_call.failed_timing(), step_cap, proceed);
+        NINFER_CUDA_STAGE("prefill");
         program_call.finish(progress.timing);
         // Each chunk counts as a unit that ran ahead of the other lanes' prompts.
         for (std::uint32_t chunk = 0; chunk < std::max(progress.chunks, 1U); ++chunk) {
@@ -2762,6 +2793,7 @@ private:
             const runtime::ExecutionTiming timing = instance_.program->prefill_batch(
                 std::span<const SequenceHandle>(sequences.data(), lanes.size()),
                 &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill.batch");
             program_call.finish(timing);
             cumulative_stats_.prefill_seconds_total +=
                 static_cast<double>(timing.elapsed_ns()) * 1e-9;
@@ -2777,6 +2809,7 @@ private:
             ProgramCallScope program_call(*this);
             auto progress =
                 instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
+            NINFER_CUDA_STAGE("prefill");
             program_call.finish(progress.timing);
             resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         }
@@ -3333,6 +3366,7 @@ private:
         ProgramCallScope program_call(*this);
         auto pending = instance_.program->decode(
             membership.sequence_span(), membership.budget_span(), &program_call.failed_timing());
+        NINFER_CUDA_STAGE("decode");
         program_call.finish(pending.execution_timing());
         cumulative_stats_.decode_seconds_total +=
             static_cast<double>(pending.execution_timing().elapsed_ns()) * 1e-9;

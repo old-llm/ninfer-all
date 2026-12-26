@@ -6,7 +6,7 @@
 //
 // usage: ninfer_benches ninfer_gguf_cpu_rows_bench [--formats IQ3_S,Q4_0,...] [--k 2560]
 //        [--tokens 1,2,4,8] [--threads 1,8] [--megabytes 1024] [--seconds 2]
-//        [--backend automatic|scalar|avx2|avx-vnni|avx512-vnni]
+//        [--backend automatic|scalar|avx|avx2|avx-vnni|avx512-vnni]
 #include "core/qtype.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -39,7 +39,10 @@ constexpr Format kFormats[] = {
     {"IQ1_M", QType::GGUF_IQ1_M},     {"IQ2_XXS", QType::GGUF_IQ2_XXS}, {"IQ2_S", QType::GGUF_IQ2_S},
     {"IQ3_XXS", QType::GGUF_IQ3_XXS}, {"IQ3_S", QType::GGUF_IQ3_S},     {"IQ4_XS", QType::GGUF_IQ4_XS},
     {"IQ2_XS", QType::GGUF_IQ2_XS},   {"Q3_K", QType::GGUF_Q3_K},       {"NVFP4", QType::GGUF_NVFP4},
-    {"Q2_K", QType::GGUF_Q2_K},
+    {"Q2_K", QType::GGUF_Q2_K},       {"Q1_0", QType::GGUF_Q1_0},       {"Q4_1", QType::GGUF_Q4_1},
+    {"Q5_1", QType::GGUF_Q5_1},       {"TQ2_T", QType::GGUF_TQ2_T},     {"TQK6", QType::GGUF_TQK6},
+    {"TQK7", QType::GGUF_TQK7},       {"TQP5", QType::GGUF_TQP5},       {"TQP6", QType::GGUF_TQP6},
+    {"TQP7", QType::GGUF_TQP7},
 };
 
 std::vector<std::string> split(const std::string& text) {
@@ -94,7 +97,8 @@ std::vector<std::uint8_t> random_rows(QType format, int k, std::size_t rows, std
                              : format == QType::GGUF_Q2_K ? 80
                                                           : 0;
             std::memcpy(p + d_at, &d, 2);
-            if (format == QType::GGUF_Q2_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K) {
+            if (format == QType::GGUF_Q2_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
+                format == QType::GGUF_Q4_1 || format == QType::GGUF_Q5_1) {
                 std::memcpy(p + d_at + 2, &dmin, 2);
             }
         }
@@ -105,6 +109,7 @@ std::vector<std::uint8_t> random_rows(QType format, int k, std::size_t rows, std
 GgufCpuBackend parse_backend(const std::string& name) {
     if (name == "automatic") { return GgufCpuBackend::Automatic; }
     if (name == "scalar") { return GgufCpuBackend::Scalar; }
+    if (name == "avx") { return GgufCpuBackend::Avx; }
     if (name == "avx2") { return GgufCpuBackend::Avx2; }
     if (name == "avx-vnni") { return GgufCpuBackend::AvxVnni; }
     if (name == "avx512-vnni") { return GgufCpuBackend::Avx512Vnni; }

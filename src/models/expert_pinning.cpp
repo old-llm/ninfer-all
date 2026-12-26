@@ -23,7 +23,7 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
         }
     }
     if (bytes == 0) { return; }
-    const auto profile = expert_profile(options.profile, reader.artifact_id(), family, widths,
+    const auto profile = expert_profile(options.profile, reader.base_artifact_id(), family, widths,
                                         reader.directory().expert_counts);
     if (!profile) { return; }
     // The cache is sized once the context has its memory. Half of what each device has free beside
@@ -57,8 +57,10 @@ ExpertBlob stored_expert_blob(const artifact::Reader& reader,
         return blob;
     }
     const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
+    const std::byte* memory    = backing.locked_bytes(run.object, run.begin, run.bytes);
     for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
-        blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes});
+        blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes, memory});
+        if (memory) { memory += segment.bytes; }
     }
     return blob;
 }

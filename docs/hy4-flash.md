@@ -42,6 +42,10 @@ Recommended community GGUF quantizations:
 - **128 GB+ RAM (`Xylolabs/Hy4-flash-GGUF`, `Q4M-E4`):** higher-precision `Q4` experts + `Q4_0`
   Engram shard.
 
+Other GGUFs of the model convert in any block type ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), those whose
+experts store gate and up rows in different types included, and expert-pruned ones: the artifact
+takes the GGUF's experts per block (384 of 512 in AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25`).
+
 The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
 Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,
 build a single artifact with this command.
@@ -95,6 +99,21 @@ expert cache, host and disk residency produced the same total negative log-likel
 the GPU and experts copied for this call. The engine includes both sets in each token’s weighted
 sum. Repeating a nine-token prompt on the full model produced identical BF16 logits with a cold
 or warm expert cache at 0 and 512 MiB.
+
+`ninfer-serve --kv-page-budget N` keeps the sparse layers' latent KV and pooled index keys of every
+sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+
+## Measurements
+
+AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
+Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
+`--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
+prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+
+| Prompt | First token | Prefill | Decode |
+|---:|---:|---:|---:|
+| 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
+| 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
 
 ## Frontend Dialect
 

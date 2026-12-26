@@ -54,6 +54,9 @@ const TypeCase kCases[] = {
     {QType::GGUF_Q4_0, gguf::GgmlType::Q4_0, "q4_0", {0}},
     {QType::GGUF_Q5_0, gguf::GgmlType::Q5_0, "q5_0", {0}},
     {QType::GGUF_Q2_0, gguf::GgmlType::Q2_0, "q2_0", {0}},
+    {QType::GGUF_Q1_0, gguf::GgmlType::Q1_0, "q1_0", {0}},
+    {QType::GGUF_Q4_1, gguf::GgmlType::Q4_1, "q4_1", {0, 2}},
+    {QType::GGUF_Q5_1, gguf::GgmlType::Q5_1, "q5_1", {0, 2}},
     {QType::GGUF_PTQ1_0, gguf::GgmlType::PTQ1_0, "ptq1_0", {26}},
 };
 
@@ -349,40 +352,43 @@ int dense_async_offered(int rows, int columns, std::int64_t row_bytes) {
         .async;
 }
 template <ggml_type T>
-int moe_async_offered(int rows, int k, int columns, std::int64_t row_bytes) {
+gguf::detail::MatrixLaunch moe_launch(int rows, int k, int columns, std::int64_t row_bytes) {
     return gguf::detail::select_moe_launch<T>(rows, k, columns, true,
-                                              gguf::detail::async_copy_width<T>(row_bytes, 0))
-        .async;
+                                              gguf::detail::async_copy_width<T>(row_bytes, 0));
 }
 struct AsyncCase {
     gguf::GgmlType type;
     const char* dense_key;
     const char* moe_key;
     int (*dense)(int, int, std::int64_t);
-    int (*moe)(int, int, int, std::int64_t);
+    gguf::detail::MatrixLaunch (*moe)(int, int, int, std::int64_t);
 };
 const AsyncCase kAsyncCases[] = {
     {gguf::GgmlType::Q4_K, "gguf_matrix/q4_k", "gguf_moe_matrix/q4_k",
-     dense_async_offered<GGML_TYPE_Q4_K>, moe_async_offered<GGML_TYPE_Q4_K>},
+     dense_async_offered<GGML_TYPE_Q4_K>, moe_launch<GGML_TYPE_Q4_K>},
     {gguf::GgmlType::Q5_K, "gguf_matrix/q5_k", "gguf_moe_matrix/q5_k",
-     dense_async_offered<GGML_TYPE_Q5_K>, moe_async_offered<GGML_TYPE_Q5_K>},
+     dense_async_offered<GGML_TYPE_Q5_K>, moe_launch<GGML_TYPE_Q5_K>},
     {gguf::GgmlType::Q4_0, "gguf_matrix/q4_0", "gguf_moe_matrix/q4_0",
-     dense_async_offered<GGML_TYPE_Q4_0>, moe_async_offered<GGML_TYPE_Q4_0>},
+     dense_async_offered<GGML_TYPE_Q4_0>, moe_launch<GGML_TYPE_Q4_0>},
     {gguf::GgmlType::Q5_0, "gguf_matrix/q5_0", "gguf_moe_matrix/q5_0",
-     dense_async_offered<GGML_TYPE_Q5_0>, moe_async_offered<GGML_TYPE_Q5_0>},
+     dense_async_offered<GGML_TYPE_Q5_0>, moe_launch<GGML_TYPE_Q5_0>},
+    {gguf::GgmlType::Q4_1, "gguf_matrix/q4_1", "gguf_moe_matrix/q4_1",
+     dense_async_offered<GGML_TYPE_Q4_1>, moe_launch<GGML_TYPE_Q4_1>},
+    {gguf::GgmlType::Q5_1, "gguf_matrix/q5_1", "gguf_moe_matrix/q5_1",
+     dense_async_offered<GGML_TYPE_Q5_1>, moe_launch<GGML_TYPE_Q5_1>},
     {gguf::GgmlType::Q8_0, "gguf_matrix/q8_0", "gguf_moe_matrix/q8_0",
-     dense_async_offered<GGML_TYPE_Q8_0>, moe_async_offered<GGML_TYPE_Q8_0>},
+     dense_async_offered<GGML_TYPE_Q8_0>, moe_launch<GGML_TYPE_Q8_0>},
     {gguf::GgmlType::IQ4_NL, "gguf_matrix/iq4_nl", "gguf_moe_matrix/iq4_nl",
-     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_async_offered<GGML_TYPE_IQ4_NL>},
+     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_launch<GGML_TYPE_IQ4_NL>},
     // Steps of whole 8-byte words: staged in 8-byte copies.
     {gguf::GgmlType::Q2_0, "gguf_matrix/q2_0", "gguf_moe_matrix/q2_0",
-     dense_async_offered<GGML_TYPE_Q2_0>, moe_async_offered<GGML_TYPE_Q2_0>},
+     dense_async_offered<GGML_TYPE_Q2_0>, moe_launch<GGML_TYPE_Q2_0>},
     {gguf::GgmlType::IQ4_XS, "gguf_matrix/iq4_xs", "gguf_moe_matrix/iq4_xs",
-     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_async_offered<GGML_TYPE_IQ4_XS>},
+     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_launch<GGML_TYPE_IQ4_XS>},
     {gguf::GgmlType::IQ1_M, nullptr, "gguf_moe_matrix/iq1_m", nullptr,
-     moe_async_offered<GGML_TYPE_IQ1_M>},
+     moe_launch<GGML_TYPE_IQ1_M>},
     {gguf::GgmlType::NVFP4, "gguf_matrix/nvfp4", "gguf_moe_matrix/nvfp4",
-     dense_async_offered<GGML_TYPE_NVFP4>, moe_async_offered<GGML_TYPE_NVFP4>},
+     dense_async_offered<GGML_TYPE_NVFP4>, moe_launch<GGML_TYPE_NVFP4>},
     // Dense products only: two 28-byte blocks a step, staged in 8-byte copies.
     {gguf::GgmlType::PTQ1_0, "gguf_matrix/ptq1_0", nullptr, dense_async_offered<GGML_TYPE_PTQ1_0>,
      nullptr},
@@ -492,7 +498,7 @@ void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int ex
     int index = 0;
     for (const char* schedule : {"", "async"}) {
         const ninfer::ops::DeviceRouteForce force(a.moe_key, schedule);
-        offered[index] = a.moe(rows, k, pairs / experts, row_bytes);
+        offered[index] = a.moe(rows, k, pairs / experts, row_bytes).async;
         DeviceBuffer plane(plane_bytes);
         check(cudaMemset(plane.p, 0xA5, plane_bytes), "moe route plane");
         const gguf::MoeTable table{reinterpret_cast<const void* const*>(table_storage.p), row_bytes,
@@ -551,16 +557,26 @@ void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
         return;
     }
     const auto offered =
-        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0); });
+        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0).async; });
+    {
+        // Forty pairs an expert: two tiles of 32 on Ampere and Ada, one of 64 elsewhere.
+        const ninfer::ops::DeviceRouteForce force(a.moe_key, "");
+        const int tile = gguf::detail::device_facts().cc / 100 == 8 ? 32 : 64;
+        if (a.moe(640, 2560, 40, 0).J != tile) {
+            throw std::runtime_error(std::string(c.name) + ": unexpected tile for 40 pairs an expert");
+        }
+    }
     for (const int pairs : {64, 128, 192, 256, 384, 512, 1024, 4096, 8192}) {
         compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)));
     }
     // Rows of 704 values (Gemma 4's expert down projections) are whole 32-value blocks but not
-    // whole 256-value steps: for the 32-value formats they start on 4 bytes only, and the async
-    // loop copies 4 bytes at a time.
+    // whole 256-value steps: for the 32-value formats but Q5_1 they start on 4 bytes only, and the
+    // async loop copies 4 bytes at a time.
     if (gguf::block_shape(c.type).elements == 32) {
         for (const int pairs : {128, 512, 1024}) {
-            compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)) != 0 ? 4 : 0, 704);
+            const int word = offered.at(column_tile(pairs / 8));
+            const int copy = word == 0 || row_bytes_of(c, 704) % word == 0 ? word : 4;
+            compare_moe_routes(c, a, pairs, copy, 704);
         }
     }
 }
@@ -726,13 +742,15 @@ int main() {
                                    offered.at(column_tile(columns)));
                 }
             }
-            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only.
+            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only,
+            // but for Q5_1's 24-byte blocks, whose even counts keep 16.
             if (gguf::block_shape(c.type).elements == 32) {
                 for (const int k : {704, 2112}) {
                     const auto host_weight = make_weight(c, 256, k, 0x3B07u + unsigned(k));
                     for (const int columns : {9, 64, 129}) {
-                        compare_routes(c, a, host_weight, 256, k, columns,
-                                       offered.at(column_tile(columns)) != 0 ? 4 : 0, true);
+                        const int word = offered.at(column_tile(columns));
+                        const int copy = word == 0 || row_bytes_of(c, k) % word == 0 ? word : 4;
+                        compare_routes(c, a, host_weight, 256, k, columns, copy, true);
                     }
                 }
             }

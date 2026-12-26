@@ -46,6 +46,9 @@ from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
+from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
+from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
+from .muse_glimmer import build_model as build_muse_glimmer
 from .hy4_flash import ARCHITECTURES as HY4_FLASH_ARCHITECTURES
 from .hy4_flash import RECIPES as HY4_FLASH_RECIPES
 from .hy4_flash import Hy4GGUFShards
@@ -164,7 +167,8 @@ def _layers(value: str):
 def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
+               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
+               **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -232,7 +236,9 @@ def main(argv=None):
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
-        "from --source dflash=DIR and --source dspark=DIR) beside text",
+        "from --source dflash=DIR and --source dspark=DIR) beside text; for Muse Glimmer vision, "
+        "dflash2 (from --source dflash2=DIR, the -assistant directory) and ablation (from --source "
+        "ablation=EDIT.safetensors) beside text",
     )
     parser.add_argument(
         "--resource",
@@ -542,7 +548,7 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
                                  "dspark=DRAFTER.gguf and text,dflash2 its DFlash2 drafter from "
                                  "--source dflash2=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             dspark = stack.enter_context(GGUFFile(paths["dspark"])) if "dspark" in paths else None
             dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
@@ -574,10 +580,56 @@ def main(argv=None):
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
             print(describe(report), flush=True)
             return
+        if architectures[0] in MUSE_GLIMMER_ARCHITECTURES:
+            wanted = (args.components or "text").split(",")
+            if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
+                    or not set(wanted) <= {"text", "vision", "dflash2", "ablation"}
+                    or set(paths) - {"gguf"} != set(wanted) - {"text", "vision"}
+                    or ("gguf" in paths) != (args.recipe == "muse_glimmer_gguf")):
+                raise ValueError("Muse Glimmer converts its text component from --model, Meta's "
+                                 "NVFP4 or INT4 directory or a BF16 one, or with muse_glimmer_gguf from --source "
+                                 "gguf=FILE beside the NVFP4 directory. --components text,vision adds its vision tower "
+                                 "from the same directory, text,dflash2 its DFlash2 drafter from "
+                                 "--source dflash2=DIR (the -assistant directory) or "
+                                 "dflash2=FILE.gguf and "
+                                 "text,ablation a directional ablation from --source "
+                                 "ablation=EDIT.safetensors")
+            dflash2 = (stack.enter_context(
+                (GGUFFile if str(paths["dflash2"]).endswith(".gguf") else SafetensorsSource)(
+                    paths["dflash2"])) if "dflash2" in paths else None)
+            ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
+                        if "ablation" in paths else None)
+            gguf = stack.enter_context(open_gguf(paths["gguf"])) if "gguf" in paths else None
+            model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2,
+                                       ablation=ablation, gguf=gguf, resource_overrides=overrides)
+            recipe = Recipe(model)
+            muse_sources = ({"base": base} | ({"dflash2": dflash2} if dflash2 else {})
+                            | ({"ablation": ablation} if ablation else {})
+                            | ({"gguf": gguf} if gguf else {}))
+            _function(args.recipe)(model, recipe, muse_sources)
+            if args.override:
+                _function(args.override)(model, recipe, muse_sources)
+            source_paths = {"base": {"path": str(args.model)}}
+            for name in ("gguf", "dflash2", "ablation"):
+                if name in paths:
+                    source_paths[name] = {"path": str(paths[name])}
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
+                            "sources": source_paths},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
                 raise ValueError("Flint converts its text component from --source gguf=FILE")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             model = build_flint(base, gguf, resource_overrides=overrides)
             recipe = Recipe(model)
             flint_sources = {"base": base, "gguf": gguf}
@@ -611,8 +663,8 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dflash a DFlash drafter from --source "
                                  "dflash=DIR and text,dspark a DSpark drafter from --source "
                                  "dspark=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
-            mtp = stack.enter_context(GGUFFile(paths["mtp"])) if "mtp" in paths else None
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
+            mtp = stack.enter_context(open_gguf(paths["mtp"])) if "mtp" in paths else None
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             drafters = {name: stack.enter_context(SafetensorsSource(paths[name]))
                         for name in ("dflash", "dspark") if name in paths}

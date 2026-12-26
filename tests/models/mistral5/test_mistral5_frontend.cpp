@@ -19,20 +19,25 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/registry.h"
 #include "text/structured_output.h"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <limits>
 #include <span>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -133,7 +138,7 @@ std::string byte_level_symbol(std::uint8_t byte) {
 constexpr std::string_view kTekkenPattern =
     R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 
-ninfer::models::qwen3_5::Frontend mistral_frontend() {
+ninfer::models::qwen3_5::Frontend mistral_frontend(bool vision = false) {
     static const std::string chat = read_source("tools/chat_templates/mistral5.jinja");
     static const auto files       = [] {
         Json vocab = Json::object();
@@ -185,7 +190,7 @@ ninfer::models::qwen3_5::Frontend mistral_frontend() {
     resources.public_token_count = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
     ninfer::models::qwen3_5::FrontendOptions options;
     options.architecture   = ninfer::models::Architecture::Mistral5;
-    options.vision_enabled = false;
+    options.vision_enabled = vision;
     options.max_context    = std::numeric_limits<std::uint32_t>::max();
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
@@ -268,6 +273,69 @@ ninfer::PromptInput two_call_chat(bool reversed) {
 
 void test_prompt() {
     const auto frontend        = mistral_frontend();
+    for (const bool merged : {false, true}) {
+        auto input = two_call_chat(false);
+        input.messages[2].reasoning_content = "old plan";
+        if (merged) {
+            input.messages.insert(input.messages.begin() + 2,
+                                  text_message(ninfer::ChatRole::Assistant, "intro"));
+        }
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            input.options.preserve_thinking = preserve;
+            const auto prompt               = frontend.prepare(input);
+            expect((decoded(prompt.token_ids()).find("[THINK]old plan[/THINK]") !=
+                    std::string::npos) == preserve.value_or(true),
+                   "closed reasoning follows preserve_thinking");
+        }
+    }
+    {
+        using ninfer::models::qwen3_5::RewriteCheckpointKind;
+        const auto chat = fi::CompiledChatTemplate::resolve(
+            read_source("tools/chat_templates/mistral5.jinja"));
+        std::vector<fi::ChatMessage> messages{
+            {.role = ninfer::ChatRole::User, .parts = {fi::ChatPart::text_part("question")}},
+            {.role = ninfer::ChatRole::Assistant,
+             .parts = {fi::ChatPart::text_part("answer")},
+             .reasoning_content = "ongoing",
+             .tool_calls = {{.id = "aaaaaaaaa", .name = "F1", .arguments_json = "{}"}}},
+            {.role = ninfer::ChatRole::Tool,
+             .parts = {fi::ChatPart::text_part("result")},
+             .tool_call_id = "aaaaaaaaa"}};
+        auto closed = messages;
+        closed.push_back(messages.front());
+        // The two rules that published artifacts embed: print always, drop when undefined.
+        for (const char* source :
+             {"{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}"
+              "{% endfor %}",
+              "{% for m in messages %}{% if preserve_thinking is defined and preserve_thinking %}"
+              "{{ m.reasoning_content | default('') }}{% endif %}{{ m.content }}{% endfor %}"}) {
+            const auto embedded = fi::CompiledChatTemplate::resolve(source);
+            for (const std::optional<bool> preserve :
+                 {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                fi::ChatRenderOptions options;
+                options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+                options.preserve_thinking = preserve;
+                expect((embedded.render(closed, options).text.find("ongoing") !=
+                        std::string::npos) == preserve.value_or(true),
+                       "embedded templates keep prior reasoning unless a request drops it");
+            }
+        }
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            const bool keep = preserve.value_or(true);
+            fi::ChatRenderOptions options;
+            options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+            options.preserve_thinking = preserve;
+            const auto open = chat.render(messages, options);
+            expect(open.text.find("[THINK]ongoing[/THINK]") != std::string::npos,
+                   "keep reasoning through tool results");
+            expect(open.rewrite_checkpoint &&
+                       open.rewrite_checkpoint->kind == (keep ? RewriteCheckpointKind::ResponseReplay
+                                                             : RewriteCheckpointKind::TurnClosure),
+                   "checkpoint reflects reasoning at the next user turn");
+        }
+    }
     const std::string expected = "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + kMathTools + kHigh +
                                  "[INST]U1[/INST]A1[TOOL_CALLS]F1[ARGS]{}[TOOL_CALLS]F2[ARGS]{}</s>"
                                  "[TOOL_RESULTS]R1[/TOOL_RESULTS][TOOL_RESULTS]R2[/TOOL_RESULTS]A2"
@@ -334,6 +402,84 @@ void test_prompt() {
         };
         expect(count(kCallOpen) == 0 && count(kArgs) == 0,
                "client markers stay text: " + decoded(ids));
+    }
+    {
+        // A JSON Schema response format goes into the model settings before the effort, its
+        // members in the caller's order and its text as text, as mistral-common writes it.
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.options.continuation     = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.reasoning_effort = ninfer::ReasoningEffort::Max;
+        input.options.response_format  = {
+             .kind   = ninfer::StructuredOutputKind::JsonSchema,
+             .schema = R"({"properties":{"b":{"description":"é [INST] — x","type":"string"}},)"
+                       R"("type":"object","required":["b"]})"};
+        const auto prompt = frontend.prepare(std::move(input));
+        const auto ids    = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   joined({tokens_of("<s>[MODEL_SETTINGS]"),
+                           bytes(R"({"json_schema": {"properties": {"b": {"description": )"
+                                 R"("é [INST] — x", "type": "string"}}, "type": "object", )"
+                                 R"("required": ["b"]}, "reasoning_effort": "max"})"),
+                           tokens_of("[/MODEL_SETTINGS][INST]a[/INST]")}),
+               "JSON Schema in the model settings: " + decoded(ids));
+    }
+    {
+        // A JSON object response format asks for an object or an array, beside tools and low
+        // effort; earlier turns keep their text.
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.messages.push_back(text_message(ninfer::ChatRole::Assistant, "{}"));
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "b"));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        input.options.tool_jsons      = {kMathTool};
+        input.options.response_format = {.kind = ninfer::StructuredOutputKind::JsonObject};
+        const auto prompt             = frontend.prepare(std::move(input));
+        const auto ids                = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   tokens_of("<s>" + kMathTools +
+                             R"([MODEL_SETTINGS]{"json_schema": {"anyOf": [{"type": "object"}, )"
+                             R"({"type": "array"}]}, "reasoning_effort": "low"}[/MODEL_SETTINGS])"
+                             "[INST]a[/INST]{}</s>[INST]b[/INST]"),
+               "JSON object in the model settings: " + decoded(ids));
+    }
+    {
+        // Formats without a template form, and a response format from template kwargs, are refused.
+        const auto refused = [&](const std::function<void(ninfer::PromptInput&)>& set) {
+            ninfer::PromptInput input;
+            input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+            input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+            set(input);
+            try {
+                static_cast<void>(frontend.prepare(std::move(input)));
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.options.response_format = {.kind    = ninfer::StructuredOutputKind::Regex,
+                                                    .grammar = "a+"};
+               }),
+               "a regular expression has no template response format");
+        expect(refused([](ninfer::PromptInput& input) {
+                   input.options.chat_template_kwargs_json =
+                       R"({"response_format":{"type":"json_object"}})";
+               }),
+               "chat_template_kwargs cannot set response_format");
+    }
+    for (const bool read : {false, true}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(text_message(ninfer::ChatRole::User, "a"));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = false;
+        input.options.open_answer     = read;
+        const auto prompt             = frontend.prepare(std::move(input));
+        const auto ids                = prompt.token_ids();
+        expect(std::vector<ninfer::TokenId>(ids.begin(), ids.end()) ==
+                   tokens_of("<s>" + kLow + "[INST]a[/INST]" + (read ? "[THINK][/THINK]" : "")),
+               "low effort chat and answer read: " + decoded(ids));
+        expect(prompt.summary().model_opens_reasoning == !read,
+               "only ordinary low effort chat can open reasoning");
     }
     {
         // chat-v15-prefixed-final: a final assistant message the model continues has no </s>.
@@ -571,6 +717,82 @@ void test_output_session() {
     }
 }
 
+// A thinking budget and --reasoning-loop conclude close the reasoning the model opened with
+// [THINK]: the control span (the guidance, then [/THINK]) ends it, and the model's next tokens are
+// content.
+void test_thinking_control() {
+    const auto frontend = mistral_frontend();
+    const auto prompt   = frontend.prepare(weather_prompt({}));
+    expect(prompt.summary().model_opens_reasoning, "the model opens its reasoning at high effort");
+    std::string looping;
+    for (int step = 0; step < 120; ++step) {
+        looping += "step " + std::to_string(step) + " checks value " +
+                   std::to_string(step * 7919 % 9973) + ". ";
+    }
+    for (int i = 0; i < 60; ++i) {
+        looping += "Wait, let me double-check the case where the list is empty. Then the function "
+                   "returns zero, which matches the expected output, so that case is fine. ";
+    }
+    for (const bool loop : {false, true}) {
+        const std::string mode = loop ? "loop guard" : "thinking budget";
+        auto session           = frontend.make_output_session(
+            prompt, {}, {},
+            loop ? ninfer::ThinkingControlOptions{.loop = ninfer::ReasoningLoopAction::Conclude}
+                           : ninfer::ThinkingControlOptions{.budget = 4});
+        Turn turn;
+        const auto commit = [&] {
+            for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning
+                                                                   : turn.content) += delta.text;
+            }
+        };
+        const std::vector<ninfer::TokenId> thought = joined({{kThinkOpen}, bytes(looping)});
+        constexpr std::uint32_t kLarge             = 1'000'000;
+        ninfer::runtime::OutputDecision last{};
+        std::size_t consumed = 0;
+        for (const std::size_t width : {std::size_t(1), std::size_t(200)}) {
+            // One token a round until the budget could be reached, then wider rounds.
+            const std::size_t end = width == 1 ? std::size_t(16) : thought.size();
+            for (; consumed < end; consumed += std::min(width, end - consumed)) {
+                const std::size_t n = std::min(width, end - consumed);
+                last = session.preview_model(std::span(thought.data() + consumed, n), kLarge,
+                                             ninfer::FinishReason::OutputLimit);
+                commit();
+                if (last.finished() ||
+                    last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                    break;
+                }
+            }
+            if (last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                break;
+            }
+        }
+        expect(last.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                   (!loop || session.thinking_stats().loop_detected),
+               mode + " applies the control span");
+        expect(loop || consumed < 16, "the budget closes the reasoning within its first tokens");
+        const auto span = session.pending_control_tokens();
+        const std::vector<ninfer::TokenId> control(span.begin(), span.end());
+        expect(control.size() > 1 && control.back() == kThinkClose &&
+                   frontend.thinking_control_token_count() == control.size(),
+               mode + "'s control span ends with [/THINK]");
+        expect(!session.reasoning_closed(), mode + ": the reasoning is open before the span");
+        const auto forced = session.preview_control(control, kLarge);
+        expect(forced.accepted_tokens == control.size() && !forced.finished(),
+               mode + "'s control span is accepted whole");
+        commit();
+        expect(session.reasoning_closed(), mode + ": [/THINK] closes the reasoning");
+        std::vector<ninfer::TokenId> answer = bytes("Sunny.");
+        answer.push_back(kEos);
+        (void)session.preview_model(answer, kLarge, ninfer::FinishReason::OutputLimit);
+        commit();
+        expect(turn.reasoning.ends_with("directly now.") && turn.content == "Sunny." &&
+                   turn.reasoning.find("[THINK]") == std::string::npos,
+               mode + ": reasoning, then content: [" + turn.reasoning.substr(0, 40) + "...] [" +
+                   turn.content + "]");
+    }
+}
+
 // Whether `grammar` admits `next` after `prefix`.
 bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
             const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
@@ -656,13 +878,89 @@ void test_call_grammars() {
     }
 }
 
+// A cache boundary after a message's last part (OpenAI's automatic boundary) lands after the whole
+// message, before its [/INST], with every image's [IMG_END] in the prefix. Mistral 5 writes [IMG]
+// with no closing marker, and fewer bytes than Qwen's <|vision_end|> may follow it; it writes one
+// image after only text before that text, as mistral-common does.
+void test_image_cache_boundary() {
+    const auto frontend = mistral_frontend(true);
+    const auto image    = [] {
+        const std::string header = "P6\n56 28\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 56 * 28 * 3, 128);
+        ninfer::MessagePart part;
+        part.kind              = ninfer::MessagePartKind::Media;
+        part.media.kind        = ninfer::MediaKind::Image;
+        part.media.bytes       = std::move(ppm);
+        part.media.media_type  = "image/x-portable-pixmap";
+        part.media.source_name = "gray.ppm";
+        return part;
+    };
+    const auto text = [](std::string value) {
+        return ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = std::move(value)};
+    };
+    constexpr ninfer::TokenId kInstClose = 4, kImageEnd = 13;
+    struct Case {
+        std::string label;
+        std::vector<ninfer::MessagePart> parts;
+    };
+    const std::string sentence = "Here are two pictures of it.";
+    std::vector<Case> cases;
+    cases.push_back({"image only", {image()}});
+    cases.push_back({"6 characters + image", {text("abcdef"), image()}});
+    cases.push_back({"7 characters + image", {text("abcdefg"), image()}});
+    cases.push_back({"text + 2 images", {text(sentence), image(), image()}});
+    cases.push_back({"2 images + text", {image(), image(), text(sentence)}});
+    for (Case& c : cases) {
+        const auto images = static_cast<std::size_t>(
+            std::count_if(c.parts.begin(), c.parts.end(), [](const ninfer::MessagePart& part) {
+                return part.kind == ninfer::MessagePartKind::Media;
+            }));
+        ninfer::PromptInput input;
+        const auto part_count = static_cast<std::uint32_t>(c.parts.size());
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = std::move(c.parts)});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.context_cache.markers.push_back(ninfer::PromptCacheMarker{
+            .after_message_count      = 1,
+            .kind                     = ninfer::PromptCacheMarkerKind::PrivateLongAnchor,
+            .location                 = ninfer::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = part_count});
+        try {
+            const auto prompt = frontend.prepare(std::move(input));
+            const auto& data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+            const auto& ids   = data.token_ids;
+            const auto marked = std::find_if(
+                data.context_cache.opportunities.begin(), data.context_cache.opportunities.end(),
+                [](const auto& opportunity) {
+                    return ninfer::has_shared_candidate_evidence(
+                        opportunity.evidence, ninfer::SharedCandidateEvidence::ExplicitBoundary);
+                });
+            if (marked == data.context_cache.opportunities.end()) {
+                expect(false, c.label + ": the boundary after the last part made no opportunity");
+                continue;
+            }
+            const auto prefix = std::span<const ninfer::TokenId>(ids).first(marked->frontier);
+            expect(marked->frontier < ids.size() && ids[marked->frontier] == kInstClose &&
+                       static_cast<std::size_t>(std::count(prefix.begin(), prefix.end(),
+                                                           kImageEnd)) == images,
+                   c.label + ": the boundary after the last part is at " +
+                       std::to_string(marked->frontier) + " of " + std::to_string(ids.size()) +
+                       ", after " + decoded(prefix));
+        } catch (const std::exception& error) {
+            expect(false, c.label + ": " + error.what());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
         test_prompt();
+        test_image_cache_boundary();
         test_decoder();
         test_output_session();
+        test_thinking_control();
         test_call_grammars();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

@@ -1,4 +1,4 @@
-// FP64 references over the actual BF16 inputs, at the Nano release's head and expert sizes.
+// FP64 references over the actual BF16 inputs, at both releases' head and expert sizes (G).
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
 #include "core/cpu_spin_pool.h"
@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -48,8 +49,8 @@ struct Array {
 
     void load() { device.copy_to_host(host.data(), device.bytes); }
 
-    void random(float scale = 1.f) {
-        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(rng)); }
+    void random(float scale = 1.f, std::mt19937& from = rng) {
+        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(from)); }
         upload();
     }
 };
@@ -69,47 +70,72 @@ void close(double actual, double expected, double abs, const char* item, double 
     }
 }
 
-void wide() {
-    Array<B> read(3), write(3), keep(3), norm(hidden), x(hidden), y(hidden), out(hidden);
-    Array<float> streams(3 * hidden);
-    read.random();
-    write.random();
-    keep.random();
-    norm.random();
-    x.random();
-    y.random();
-    streams.random();
-    Connection c{read.p(), write.p(), keep.p(), norm.p()};
-    k::write(streams.p(), c, x.p(), y.p(), 1, nullptr);
-    k::read(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
-    out.load();
-    std::vector<double> sum(hidden);
-    for (int s = 0; s < 3; ++s) {
-        for (int i = 0; i < hidden; ++i) {
-            double update = double(x[i]) + double(y[i]);
-            double v      = streams[s * hidden + i] * (1 - .1 * sigmoid(-float(keep[s]))) +
-                       2 * sigmoid(write[s]) * update;
-            sum[i] += sigmoid(read[s]) * v;
-        }
+// A layer's write of n tokens' wide residual and two reads after it: in one connect() pass
+// (fused) or a write and then the reads. Its inputs come from a generator of its own.
+template <class G>
+void wide(int n, bool fused) {
+    constexpr int hidden = G::hidden;
+    std::mt19937 own(n);
+    Array<B> logit(3), logit2(3), write(3), keep(3), norm(hidden), norm2(hidden), x(n * hidden),
+        y(n * hidden), out(n * hidden), out2(n * hidden);
+    Array<float> streams(n * 3 * hidden);
+    for (Array<B>* a : {&logit, &logit2, &write, &keep, &norm, &norm2, &x, &y}) {
+        a->random(1.f, own);
     }
-    double rms =
-        std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
-    for (int i = 0; i < hidden; ++i) {
-        close(out[i], sum[i] / rms * float(norm[i]), 1e-5, "wide", .004);
+    streams.random(1.f, own);
+    const std::vector<float> before = streams.host;
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Write w{&c, x.p(), y.p()};
+    const k::Read first{logit.p(), norm.p(), out.p()}, second{logit2.p(), norm2.p(), out2.p()};
+    if (fused) {
+        k::connect<G>(streams.p(), w, {first, second}, n, nullptr);
+    } else {
+        k::connect<G>(streams.p(), w, {}, n, nullptr);
+        k::connect<G>(streams.p(), {}, {first, second}, n, nullptr);
+    }
+    out.load();
+    out2.load();
+    streams.load();
+    for (int t = 0; t < n; ++t) {
+        std::vector<double> v(3 * hidden);
+        for (int s = 0; s < 3; ++s) {
+            for (int i = 0; i < hidden; ++i) {
+                const int at        = t * 3 * hidden + s * hidden + i;
+                const double update = double(x[t * hidden + i]) + double(y[t * hidden + i]);
+                v[s * hidden + i]   = before[at] * (1 - .1 * sigmoid(-float(keep[s]))) +
+                                    2 * sigmoid(write[s]) * update;
+                close(streams.host[at], v[s * hidden + i], 1e-5, "wide write", 1e-6);
+            }
+        }
+        for (auto [l, g, o] : {std::tuple{&logit, &norm, &out}, std::tuple{&logit2, &norm2, &out2}}) {
+            std::vector<double> sum(hidden);
+            for (int s = 0; s < 3; ++s) {
+                for (int i = 0; i < hidden; ++i) { sum[i] += sigmoid((*l)[s]) * v[s * hidden + i]; }
+            }
+            const double rms = std::sqrt(
+                std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
+            for (int i = 0; i < hidden; ++i) {
+                close((*o)[t * hidden + i], sum[i] / rms * float((*g)[i]), 1e-5, "wide read", .004);
+            }
+        }
     }
 }
 
+// The first head decays far past Flash's floor (weights.h decay_floor) from a large state: under
+// the floor the state of the first token keeps e^-20 of it, which its output shows.
+template <class G>
 void recurrent(const std::vector<int>& chunks) {
+    constexpr int heads = G::heads;
     constexpr int Q = heads * key, K = 3 * Q, V = 3 * heads * value;
     const int n      = std::accumulate(chunks.begin(), chunks.end(), 0);
     const int widest = *std::max_element(chunks.begin(), chunks.end());
-    DeviceBuffer workspace(k::span_workspace_bytes(widest));
-    constexpr std::size_t kStride = k::state_values * sizeof(float) + k::history * sizeof(B);
+    DeviceBuffer workspace(k::span_workspace_bytes<G>(widest));
+    constexpr std::size_t kStride = k::state_values<G> * sizeof(float) + k::history<G> * sizeof(B);
     Array<std::byte> kept(1);
     Array<B> q(n * Q), keys(n * K), v(n * V), b(n * heads * 3), decay(n * heads),
         gate(n * heads * value), out(n * heads * value), a(heads), dt(heads), norm(heads * value),
-        hist(k::history), qc(4 * Q), kc(4 * K), vc(4 * V);
-    Array<float> s(k::state_values);
+        hist(k::history<G>), qc(4 * Q), kc(4 * K), vc(4 * V);
+    Array<float> s(k::state_values<G>);
     q.random();
     keys.random();
     v.random();
@@ -117,13 +143,53 @@ void recurrent(const std::vector<int>& chunks) {
     decay.random();
     gate.random();
     a.random();
+    a[0] = B(3.5f);
+    a.upload();
     dt.random();
+    dt[0] = B(3.f);
+    dt.upload();
     norm.random();
     hist.random();
     qc.random();
     kc.random();
     vc.random();
+    // An input whose convolution lies near a BF16 rounding midpoint, where FP32's sum may round to
+    // either neighbour, is drawn again: the oracle's rounded values are then the kernel's. The
+    // weight of the token's own input is drawn again too when it is too small to move the sum.
+    const auto settle = [&](Array<B>& x, Array<B>& w, int dim, int offset) {
+        for (bool again = true; again;) {
+            again = false;
+            for (int t = 0; t < n; ++t) {
+                for (int c = 0; c < dim; ++c) {
+                    double z = 0, size = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        const int at      = t - 3 + j;
+                        const double term = double(w[4 * c + j]) *
+                                            double(at < 0 ? hist[offset + (at + 3) * dim + c]
+                                                          : x[at * dim + c]);
+                        z += term;
+                        size += std::abs(term);
+                    }
+                    const double y = z * sigmoid(z), slack = 2e-6 * (size + std::abs(y));
+                    if (rounded(y - slack) != rounded(y + slack)) {
+                        x[t * dim + c] = B(std::uniform_real_distribution<float>(-1.f, 1.f)(rng));
+                        if (std::abs(float(w[4 * c + 3])) < .05f) {
+                            w[4 * c + 3] = B(std::uniform_real_distribution<float>(.05f, 1.f)(rng));
+                        }
+                        again = true;
+                    }
+                }
+            }
+        }
+        x.upload();
+        w.upload();
+    };
+    settle(q, qc, Q, 0);
+    settle(keys, kc, K, 3 * Q);
+    settle(v, vc, V, 3 * (Q + K));
     s.random(.01f);
+    for (int i = 0; i < key * value; ++i) { s[i] *= 1e11f; }
+    s.upload();
     Layer l{};
     l.q_conv  = qc.p();
     l.k_conv  = kc.p();
@@ -143,7 +209,7 @@ void recurrent(const std::vector<int>& chunks) {
         // The last narrow chunk also keeps the state after each of its tokens but the last.
         const bool keeps = m > 1 && m < k::span_tokens && start + m == n;
         if (keeps) { kept = Array<std::byte>(std::size_t(m - 1) * kStride); }
-        k::delta(l, d, hist.p(), s.p(), workspace.p, m,
+        k::delta<G>(l, d, hist.p(), s.p(), workspace.p, m,
                  keeps ? k::Trail{kept.p(), kStride} : k::Trail{}, nullptr);
         start += m;
     }
@@ -167,8 +233,10 @@ void recurrent(const std::vector<int>& chunks) {
     for (int t = 0; t < n; ++t) {
         for (int h = 0; h < heads; ++h) {
             int th        = t * heads + h;
-            double f      = std::exp(-std::exp(double(a[h])) *
-                                     std::log1p(std::exp(double(decay[th]) + double(dt[h]))));
+            double x = -std::exp(double(a[h])) *
+                       std::log1p(std::exp(double(decay[th]) + double(dt[h])));
+            if (G::decay_floor != 0.f) { x = std::max(x, double(G::decay_floor)); }
+            double f      = std::exp(x);
             double* block = state.data() + h * key * value;
             for (int j = 0; j < key * value; ++j) { block[j] *= f; }
             for (int r = 0; r < 3; ++r) {
@@ -195,16 +263,19 @@ void recurrent(const std::vector<int>& chunks) {
                 z[j]       = rounded(dot / std::sqrt(double(key))) * g * sigmoid(g);
             }
             double rms = std::sqrt(std::inner_product(z, z + value, z, 0.) / value + 1e-5);
+            // The kernel rounds dot / sqrt(key) to BF16 from FP32 sums, which near a rounding
+            // boundary may take the neighbor of the oracle's rounding (2^-7 relative at most), and
+            // rounds its output to BF16 (2^-8 more).
             for (int j = 0; j < value; ++j) {
                 close(out[th * value + j], z[j] / rms * float(norm[h * value + j]), .002,
-                      "GDP gate", .005);
+                      "GDP gate", 0x1p-7 + 0x1p-8);
             }
         }
         if (kept.host.size() < kStride || t < kept_from || t + 1 == n) { continue; }
         const auto* at    = kept.host.data() + (t - kept_from) * kStride;
         const auto* after = reinterpret_cast<const float*>(at);
-        for (int i = 0; i < k::state_values; ++i) { close(after[i], state[i], 2e-5, "GDP trail"); }
-        const auto* rows = reinterpret_cast<const B*>(after + k::state_values);
+        for (int i = 0; i < k::state_values<G>; ++i) { close(after[i], state[i], 2e-5, "GDP trail"); }
+        const auto* rows = reinterpret_cast<const B*>(after + k::state_values<G>);
         for (auto [x, dim] : {std::pair{&q, Q}, {&keys, K}, {&v, V}}) {
             const int offset = x == &q ? 0 : x == &keys ? 3 * Q : 3 * (Q + K);
             for (int i = 0; i < 3 * dim; ++i) {
@@ -216,7 +287,14 @@ void recurrent(const std::vector<int>& chunks) {
         }
     }
     s.load();
-    for (int i = 0; i < k::state_values; ++i) { close(s[i], state[i], 2e-5, "GDP state"); }
+    for (int i = 0; i < k::state_values<G>; ++i) {
+        if (!(std::abs(s[i] - state[i]) <= 2e-5)) {
+            throw std::runtime_error(std::string(G::name) + " GDP state " + std::to_string(i) +
+                                     " of head " + std::to_string(i / (key * value)) + " got " +
+                                     std::to_string(s[i]) + ", expected " +
+                                     std::to_string(state[i]));
+        }
+    }
 }
 
 // A matrix's 12-bit form on the device. A few small values of each block lie below its base's range.
@@ -238,6 +316,53 @@ struct Coded {
     }
 };
 
+// A matrix as MXFP8 rows on the device: codes over all of E4M3 but NaN (zeros, subnormals and
+// +-448 included) and exponents in [low, low + span); `m` takes their values, each exact in BF16.
+struct Mxfp8 {
+    std::unique_ptr<DeviceBuffer> device;
+    std::size_t values = 0;
+
+    Mxfp8(Array<B>& m, int low, int span) : values(m.host.size()) {
+        std::vector<unsigned char> bytes(values + values / 32);
+        for (std::size_t g = 0; g < values / 32; ++g) {
+            const int e           = low + int(rng() % unsigned(span));
+            bytes[values + g]     = static_cast<unsigned char>(e);
+            for (std::size_t j = g * 32; j < g * 32 + 32; ++j) {
+                auto c = static_cast<unsigned char>(rng() % 256);
+                if ((c & 0x7f) == 0x7f) { c ^= 1; }
+                bytes[j]       = c;
+                const int E    = c >> 3 & 15, M = c & 7;
+                const double v = (E ? (8 + M) * std::ldexp(1.0, E - 10) : M * std::ldexp(1.0, -9)) *
+                                 (c & 0x80 ? -1 : 1);
+                const auto f   = float(std::ldexp(v, e - 127));
+                m.host[j]      = B(f);
+                expect(float(m.host[j]) == f, "MXFP8 test value outside BF16");
+            }
+        }
+        m.upload();
+        device = std::make_unique<DeviceBuffer>(bytes.size());
+        device->copy_from_host(bytes.data(), bytes.size());
+    }
+
+    Matrix matrix() const {
+        const auto* p = static_cast<const unsigned char*>(device->p);
+        return {p, false, std::int64_t(values), p + values};
+    }
+};
+
+// MXFP8 rows as BF16 words, in two calls.
+void decoded8(int rows, int cols) {
+    Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
+    const Mxfp8 rows8(m, 96, 60);
+    const int first = rows / 3;
+    k::decode(rows8.matrix(), 0, first, cols, out.p(), nullptr);
+    k::decode(rows8.matrix(), first, rows - first, cols, out.p() + std::size_t(first) * cols,
+              nullptr);
+    out.load();
+    expect(std::memcmp(out.host.data(), m.host.data(), m.device.bytes) == 0,
+           "decoded MXFP8 rows differ from their BF16 values");
+}
+
 // Rows of a coded matrix as the words a wide call's products read.
 void decoded(int rows, int cols) {
     Array<B> m(std::size_t(rows) * cols), out(std::size_t(rows) * cols);
@@ -252,31 +377,73 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
-// A few tokens' projections: matrices of several heights in one launch, every second one in 12 bits.
-void projections(int n, int cols, bool codes) {
+// BF16 rows as ggml Q8_0 blocks for --fast-prefill, byte for byte as ggml's reference rounds them
+// (a zero block's scale is zero), against the codes the bridge's dequantizer reads back.
+void q8_rows(int values) {
+    Array<B> x(values);
+    x.random(3.f);
+    for (int i = 64; i < 96; ++i) { x[i] = B(0.f); }
+    x[100] = B(-1e-30f);
+    x.upload();
+    Array<unsigned char> out(std::size_t(values) / 32 * 34);
+    k::round_q8_0(x.p(), values, out.p(), nullptr);
+    out.load();
+    for (int b = 0; b < values / 32; ++b) {
+        float most = 0;
+        for (int j = 0; j < 32; ++j) { most = std::max(most, std::abs(float(x[b * 32 + j]))); }
+        const float d = most / 127.F, inv = d != 0.F ? 1.F / d : 0.F;
+        unsigned char want[34];
+        const __half scale = __float2half_rn(d);
+        std::memcpy(want, &scale, 2);
+        for (int j = 0; j < 32; ++j) {
+            want[2 + j] = static_cast<unsigned char>(
+                static_cast<signed char>(std::round(float(x[b * 32 + j]) * inv)));
+        }
+        expect(std::memcmp(want, out.host.data() + std::size_t(b) * 34, 34) == 0,
+               "Q8_0 block " + std::to_string(b) + " differs from ggml's rounding");
+    }
+}
+
+// A few tokens' projections: matrices of several heights in one launch, every second one encoded
+// (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
+void projections(int n, int cols, int form) {
     const int rows[] = {40, 4, 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
-    std::vector<std::unique_ptr<Array<B>>> weights, outs;
+    std::vector<std::unique_ptr<Array<B>>> weights, outs, plain;
     std::vector<Coded> coded;
-    Array<float> wide(std::size_t(n) * rows[2]);
-    std::vector<k::Projection> list;
+    std::vector<Mxfp8> rows8;
+    Array<float> wide(std::size_t(n) * rows[2]), wide_plain(std::size_t(n) * rows[2]);
+    std::vector<k::Projection> list, words;
     for (int r : rows) {
         weights.push_back(std::make_unique<Array<B>>(std::size_t(r) * cols));
         outs.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
+        plain.push_back(std::make_unique<Array<B>>(std::size_t(n) * r));
         weights.back()->random(.1f);
         const bool fp32 = list.size() == 2;
         Matrix matrix{weights.back()->p()};
-        if (codes && list.size() % 2 == 0) {
+        if (form == 1 && list.size() % 2 == 0) {
             coded.emplace_back(*weights.back());
             matrix = {coded.back().device->p, true};
+        } else if (form == 2 && list.size() % 2 == 0) {
+            rows8.emplace_back(*weights.back(), 112, 5);
+            matrix = rows8.back().matrix();
         }
         list.push_back({matrix, fp32 ? static_cast<void*>(wide.p()) : outs.back()->p(), r, fp32});
+        words.push_back({Matrix{weights.back()->p()},
+                         fp32 ? static_cast<void*>(wide_plain.p()) : plain.back()->p(), r, fp32});
     }
     k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    k::project(words.data(), int(words.size()), x.p(), cols, n, nullptr);
     wide.load();
+    wide_plain.load();
+    expect(std::memcmp(wide.host.data(), wide_plain.host.data(), wide.device.bytes) == 0,
+           "encoded FP32 projections differ from their words'");
     for (std::size_t i = 0; i < list.size(); ++i) {
         outs[i]->load();
+        plain[i]->load();
+        expect(std::memcmp(outs[i]->host.data(), plain[i]->host.data(), outs[i]->device.bytes) == 0,
+               "encoded projections differ from their words'");
         for (int t = 0; t < n; ++t) {
             for (int r = 0; r < rows[i]; ++r) {
                 double z = 0;
@@ -291,38 +458,44 @@ void projections(int n, int cols, bool codes) {
     }
 }
 
-void routing() {
-    Array<float> logits(2 * experts), bias(experts), w(2 * selected);
-    Array<int> ids(2 * selected);
+// Nano ranks by sigmoid(logit) + bias, Flash by logit + bias; `routes` experts a token.
+template <class G>
+void routing(int routes) {
+    Array<float> logits(2 * experts), bias(experts), w(2 * routes);
+    Array<int> ids(2 * routes);
     for (int i = 0; i < experts; ++i) {
         logits[i] = float(i % 23 - 11) / 8;
         bias[i]   = i % 51 == 0 ? 1.f : 0.f;
     }
     logits.upload();
     bias.upload();
-    k::route(logits.p(), bias.p(), ids.p(), w.p(), 2, nullptr);
+    k::route<G>(logits.p(), bias.p(), ids.p(), w.p(), 2, routes, nullptr);
     ids.load();
     w.load();
     for (int t = 0; t < 2; ++t) {
         std::vector<int> order(experts);
         std::iota(order.begin(), order.end(), 0);
         auto p = [&](int i) { return sigmoid(logits[t * experts + i]); };
+        auto rank = [&](int i) {
+            return (G::logit_bias ? double(logits[t * experts + i]) : p(i)) + bias[i];
+        };
         std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return p(a) + bias[a] > p(b) + bias[b]; });
+                         [&](int a, int b) { return rank(a) > rank(b); });
         double sum = 0;
-        for (int j = 0; j < selected; ++j) { sum += p(order[j]); }
-        for (int j = 0; j < selected; ++j) {
-            expect(ids[t * selected + j] == order[j], "router index");
-            close(w[t * selected + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
+        for (int j = 0; j < routes; ++j) { sum += p(order[j]); }
+        for (int j = 0; j < routes; ++j) {
+            expect(ids[t * routes + j] == order[j], "router index");
+            close(w[t * routes + j], 3.16 * p(order[j]) / sum, 2e-6, "router weight");
         }
     }
 }
 
 // One token runs the pair-at-a-time products, many tokens the ones grouped by expert.
 // The CPU's products of every pair, of every backend this machine has, are the GPU's bit for bit.
+template <class G>
 void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& ids, Array<B>& x,
-              const Array<B>& rows) {
-    constexpr int bytes = latent * width / 32 * 17;
+              const Array<B>& rows, int routes) {
+    constexpr int bytes = G::latent * G::width / 32 * 17;
     std::vector<int> used(ids.host);
     std::sort(used.begin(), used.end());
     used.erase(std::unique(used.begin(), used.end()), used.end());
@@ -334,9 +507,10 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     using Backend = ops::GgufCpuBackend;
     for (auto backend : {Backend::Scalar, Backend::Avx2, Backend::Avx512Vnni}) {
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
-        for (unsigned threads : {1U, 5U}) {
+        for (unsigned threads : {1U, 5U, 12U, 16U}) {
+            if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(backend);
+            CpuExperts cpu(G::latent, G::width, routes, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -349,8 +523,35 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
     }
 }
 
+// The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+void single_expert_scales() {
+    using Backend = ops::GgufCpuBackend;
+    if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
+    constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
+    std::vector<std::byte> up(32 * 17), down(32 * 17);
+    for (int r = 0; r < 32; ++r) {
+        up[17 * r] = std::byte{157};
+        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
+        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+    }
+    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+    const std::int32_t ids[] = {0};
+    std::vector<B> x(32, B(0.0F)), y(32);
+    x[0] = B(0x1p-30F);
+    CpuExperts cpu(32, 32, 1, Backend::Avx2);
+    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
+                 reinterpret_cast<std::byte*>(y.data()), nullptr});
+    for (int r = 0; r < 32; ++r) {
+        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
+        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+    }
+}
+
 // The wide product without BF16 tensor cores, past a tile of the weights or of the inputs: in
-// FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range.
+// FP32, or on FP16 tensor cores (`half`) with inputs beyond FP16's range, there also from weights
+// converted to FP16 once beforehand (a span's decoded matrices), with the same bits.
 void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     Array<B> w(std::size_t(rows) * cols), x(std::size_t(n) * cols), y(std::size_t(n) * rows);
     Array<float> z(std::size_t(n) * rows);
@@ -368,30 +569,51 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     expect(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "no cuBLAS handle");
     // Two bands of rows, as the products of a matrix decoded a band at a time.
     const int band = rows / 3;
-    for (int first : {0, band}) {
-        const int count = first ? rows - band : band;
-        void* out = fp32 ? static_cast<void*>(z.p() + first) : static_cast<void*>(y.p() + first);
-        if (half) {
-            k::linear_fp16(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
-                           fp32, space.p, nullptr);
-        } else {
-            k::linear_fp32(w.p() + std::size_t(first) * cols, x.p(), out, rows, count, cols, n,
-                           fp32, static_cast<float*>(space.p), blas, nullptr);
+    const auto run = [&](B* weights, bool half_weights, Array<B>& to, Array<float>& to32) {
+        for (int first : {0, band}) {
+            const int count = first ? rows - band : band;
+            void* out       = fp32 ? static_cast<void*>(to32.p() + first)
+                                   : static_cast<void*>(to.p() + first);
+            if (half) {
+                k::linear_fp16(weights + std::size_t(first) * cols, half_weights, x.p(), out, rows,
+                               count, cols, n, fp32, space.p, nullptr);
+            } else {
+                k::linear_fp32(weights + std::size_t(first) * cols, x.p(), out, rows, count, cols,
+                               n, fp32, static_cast<float*>(space.p), blas, nullptr);
+            }
         }
+        to.load();
+        to32.load();
+    };
+    run(w.p(), false, y, z);
+    if (half) {
+        Array<B> w16(w.host.size()), y16(y.host.size());
+        Array<float> z16(z.host.size());
+        expect(cudaMemcpy(w16.p(), w.p(), w.device.bytes, cudaMemcpyDeviceToDevice) ==
+                   cudaSuccess,
+               "weight copy");
+        k::to_half(w16.p(), std::int64_t(rows) * cols, nullptr);
+        run(w16.p(), true, y16, z16);
+        expect(fp32 ? std::memcmp(z.host.data(), z16.host.data(), z.device.bytes) == 0
+                    : std::memcmp(y.host.data(), y16.host.data(), y.device.bytes) == 0,
+               "FP16 wide product from FP16 words differs from the one from BF16 words");
     }
-    y.load();
-    z.load();
     cublasDestroy(blas);
     const auto check = [&](int t, int r) {
-        double sum = 0, size = 0;
+        double sum = 0, size = 0, held = 0;
         for (int i = 0; i < cols; ++i) {
-            const double v = double(float(w[r * cols + i])) * double(float(x[t * cols + i]));
-            sum += v;
-            size += std::abs(v);
+            const double wi = double(float(w[r * cols + i])), xi = double(float(x[t * cols + i]));
+            sum += wi * xi;
+            size += std::abs(wi * xi);
+            if (half && std::abs(xi) > 65504) { held += 65504 * std::abs(wi); }
         }
         const int at = t * rows + r;
-        // FP16 keeps values below its normal range to 2^-25.
-        const double tiny = half ? 6e-8 * cols : 0;
+        // FP16 keeps values below its normal range to 2^-25. Tensor cores add products to the FP32
+        // sum by truncation (Fasi et al., "Numerical behavior of NVIDIA tensor cores", 2021), so a
+        // saturated column's 65504 |w| carried in the sum loses up to a unit in its last place a
+        // block; the check allows one for every four columns. On a Quadro RTX 6000 at 5632 columns
+        // one such product first in the sum moved it by up to 0.998 (128 units), last by 0.008.
+        const double tiny = half ? 6e-8 * cols + std::ldexp(held, -23) * ((cols + 3) / 4) : 0;
         close(fp32 ? z[at] : float(y[at]), fp32 ? sum : rounded(sum), 1e-6 * size + tiny,
               half ? "FP16 wide product" : "wide product", fp32 ? 0 : .008);
     };
@@ -401,12 +623,155 @@ void wide_products(int rows, int cols, int n, bool fp32, bool half = false) {
     }
 }
 
-// The routed experts of n tokens over the first `used` experts, from one bank or (`tabled`) through
-// a table of expert pointers, as host and disk placements reach them (on Volta, the GGUF matrix
-// kernel's FP16 products).
-void products(int n, int used, bool tabled = false) {
-    constexpr int bytes = latent * width / 32 * 17;
-    const int pairs     = n * selected;
+double e4m3_value(unsigned char code);
+
+// The code of the E4M3 value nearest z, ties to even, at most 448 in magnitude (the vendor's
+// saturating conversion).
+unsigned char e4m3_rounded(double z) {
+    const unsigned char sign = std::signbit(z) ? 0x80 : 0;
+    const double a           = std::min(448., std::abs(z));
+    int e;
+    std::frexp(a, &e); // a in [2^(e - 1), 2^e)
+    const double step = std::exp2(std::max(-9, e - 4));
+    const double v    = std::nearbyint(a / step) * step;
+    if (v < 0x1p-6) { return sign | static_cast<unsigned char>(v * 512); }
+    const int x = int(std::floor(std::log2(v)));
+    return sign | static_cast<unsigned char>((x + 7) << 3 | int((v / std::exp2(x) - 1) * 8));
+}
+
+// --fast-prefill's grouped call on the other cards of the Ampere tier: each weight block's E2M1
+// magnitudes doubled, times 2^(its exponent - its group's largest + 3), rounded half up below and
+// signed (a group: an up row, 128 columns of a down row); each token's inputs as int8 codes of
+// its largest magnitude over 127; the int32 sums of a group times its factor 2^(largest - 131) and
+// its input's scale, in FP32 as the kernels sum them; the up sums' activated BF16 values as u8
+// codes of one scale a pair and 128 rows, their largest over 255. The up products' tanh within
+// 1e-6 bounds their codes; the down rows are exact from the middle the call stored.
+template <class G>
+void int8_products(const Layer& layer, const void* const* table, Array<unsigned char>& up,
+                   Array<unsigned char>& down, Array<int>& ids, Array<float>& w, Array<B>& x,
+                   DeviceBuffer& workspace, int n, int routes) {
+    constexpr int latent = G::latent, width = G::width;
+    constexpr int bytes  = latent * width / 32 * 17;
+    const int pairs      = n * routes;
+    Array<B> mid(pairs * width), y(pairs * latent), out(n * latent);
+    k::moe<G>(layer, table, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(), workspace.p, n, routes,
+              nullptr, true);
+    mid.load();
+    y.load();
+    const auto* middle = reinterpret_cast<const unsigned char*>(mid.host.data());
+    const auto* codes  = reinterpret_cast<const signed char*>(middle + std::size_t(pairs) * width);
+    std::vector<float> scales(std::size_t(n) + std::size_t(pairs) * (width / 128));
+    std::memcpy(scales.data(), codes + std::size_t(n) * latent, scales.size() * sizeof(float));
+    const float* middle_scales = scales.data() + n;
+    // The tokens' codes and scales, exactly.
+    for (int t = 0; t < n; ++t) {
+        float most = 0;
+        for (int i = 0; i < latent; ++i) { most = std::max(most, std::abs(float(x[t * latent + i]))); }
+        const float scale = most > 0 ? most / 127.f : 1.f, inverse = 1.f / scale;
+        expect(scales[t] == scale, "int8 expert input scale");
+        for (int i = 0; i < latent; ++i) {
+            const float want = std::nearbyint(float(x[t * latent + i]) * inverse);
+            if (codes[std::size_t(t) * latent + i] != int(want)) {
+                close(codes[std::size_t(t) * latent + i], want, 0, "int8 expert input code");
+            }
+        }
+    }
+    // Row `row` of expert e's matrix as int8 values and each group's factor.
+    auto decode = [&](Array<unsigned char>& a, int e, int row, int cols, int group,
+                      std::vector<int>& q, std::vector<float>& factor) {
+        static constexpr int doubled[] = {0, 1, 2, 3, 4, 6, 8, 12};
+        const auto* r = a.host.data() + std::size_t(e) * bytes + std::size_t(row) * cols / 32 * 17;
+        q.assign(cols, 0);
+        factor.assign(cols / group, 0.f);
+        for (int g = 0; g < cols / group; ++g) {
+            int ref = 0;
+            for (int b = g * group / 32; b < (g + 1) * group / 32; ++b) { ref = std::max(ref, int(r[17 * b])); }
+            factor[g] = std::ldexp(1.f, ref - 131);
+            for (int c = g * group; c < (g + 1) * group; ++c) {
+                const auto* block = r + 17 * (c / 32);
+                const int code    = (block[1 + c % 16] >> (c % 32 >= 16 ? 4 : 0)) & 15;
+                const int s = int(block[0]) - ref + 3, m = doubled[code & 7];
+                const int v = s >= 0 ? m << s : s >= -4 ? (m + (1 << (-s - 1))) >> -s : 0;
+                q[c]        = code & 8 ? -v : v;
+            }
+        }
+    };
+    std::vector<int> q;
+    std::vector<float> factor;
+    // Pair p's up sum of row i as the kernel's FP32 value.
+    auto up_sum = [&](int p, int i) {
+        decode(up, ids[p], i, latent, latent, q, factor);
+        const int t     = p / routes;
+        long long whole = 0;
+        for (int c = 0; c < latent; ++c) { whole += (long long)q[c] * codes[std::size_t(t) * latent + c]; }
+        return std::fma(float(whole), factor[0] * scales[t], 0.f);
+    };
+    // Its activated BF16 value, the tanh 1e-6 to the `side`.
+    auto act = [](float s, double side) {
+        const double v = 16 * std::tanh(std::max(0., rounded(s)) / 16);
+        const double c = rounded(v * (1 + side * 1e-6));
+        return float(rounded(c * c));
+    };
+    auto code_of = [](float v, float scale) { return int(std::nearbyint(v * (1.f / scale))); };
+    const int stride = 61;
+    for (int p = 0; p < pairs; ++p) {
+        // The first and last pairs' whole middle: every scale, every code.
+        const bool whole = p == 0 || p == pairs - 1;
+        for (int part = 0; whole && part < width / 128; ++part) {
+            float most = 0;
+            std::vector<float> low(128), high(128);
+            for (int i = 0; i < 128; ++i) {
+                const float sum = up_sum(p, 128 * part + i);
+                low[i]          = act(sum, -1);
+                high[i]         = act(sum, 1);
+                most            = std::max(most, high[i]);
+            }
+            const float scale = middle_scales[std::size_t(p) * (width / 128) + part];
+            const float least = *std::max_element(low.begin(), low.end());
+            expect(scale >= (least > 0 ? least / 255.f : 1.f) && scale <= (most > 0 ? most / 255.f : 1.f),
+                   "int8 expert middle scale");
+            for (int i = 0; i < 128; ++i) {
+                const int got = middle[std::size_t(p) * width + 128 * part + i];
+                if (!(got >= code_of(low[i], scale) && got <= code_of(high[i], scale))) {
+                    close(got, code_of(low[i], scale), 0, "int8 expert up");
+                }
+            }
+        }
+        for (int i = p % stride; !whole && i < width; i += stride) {
+            const float scale = middle_scales[std::size_t(p) * (width / 128) + i / 128];
+            const int got     = middle[std::size_t(p) * width + i];
+            const float sum   = up_sum(p, i);
+            if (!(got >= code_of(act(sum, -1), scale) && got <= code_of(act(sum, 1), scale))) {
+                close(got, code_of(act(sum, 0), scale), 0, "int8 expert up");
+            }
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            decode(down, ids[p], i, width, 128, q, factor);
+            float s = 0;
+            for (int g = 0; g < width / 128; ++g) {
+                long long part = 0;
+                for (int c = 128 * g; c < 128 * (g + 1); ++c) {
+                    part += (long long)q[c] * middle[std::size_t(p) * width + c];
+                }
+                s = std::fma(float(part), factor[g] * middle_scales[std::size_t(p) * (width / 128) + g], s);
+            }
+            const B want(s);
+            if (std::memcmp(&want, &y.host[std::size_t(p) * latent + i], sizeof(B)) != 0) {
+                close(y[p * latent + i], float(want), 0, "int8 expert down");
+            }
+        }
+    }
+}
+
+// The routed experts of n tokens over the first `used` experts, `routes` of them a token (the
+// trained ten, or --experts-per-token's), from one bank or (`tabled`) through a table of expert
+// pointers, as host and disk placements reach them (on Volta, the GGUF matrix kernel's FP16
+// products).
+template <class G>
+void products(int n, int used, bool tabled = false, int routes = selected, int spread = 3) {
+    constexpr int latent = G::latent, width = G::width;
+    constexpr int bytes  = latent * width / 32 * 17;
+    const int pairs      = n * routes;
     // A tail past the last expert, as the banks keep: the GGUF decoder reads up to three bytes past
     // a row's last block.
     Array<unsigned char> up(std::size_t(used) * bytes + 64), down(std::size_t(used) * bytes + 64);
@@ -415,15 +780,15 @@ void products(int n, int used, bool tabled = false) {
     Array<B> x(n * latent), norm(latent), mid(pairs * width), y(pairs * latent), out(n * latent);
     for (auto* u : {&up, &down}) {
         for (std::size_t i = 0; i < u->host.size(); ++i) {
-            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % 3);
+            u->host[i] = static_cast<unsigned char>(i % 17 ? rng() % 256 : 119 + rng() % spread);
         }
         u->upload();
     }
     for (int t = 0; t < n; ++t) { // the first experts take more pairs than the last
-        for (int j = 0, e = 0; j < selected; ++j, ++e) {
-            const int spare = used - selected - (e - j);
+        for (int j = 0, e = 0; j < routes; ++j, ++e) {
+            const int spare = used - routes - (e - j);
             if (spare > 0 && rng() % 4 == 0) { ++e; }
-            ids[t * selected + j] = e;
+            ids[t * routes + j] = e;
         }
     }
     x.random();
@@ -434,7 +799,7 @@ void products(int n, int used, bool tabled = false) {
     layer.w1          = up.p();
     layer.w2          = down.p();
     layer.latent_norm = norm.p();
-    DeviceBuffer workspace(k::expert_workspace_bytes(n));
+    DeviceBuffer workspace(k::expert_workspace_bytes<G>(n, routes));
     Array<const void*> table(4 * experts);
     if (tabled) {
         for (int e = 0; e < used; ++e) {
@@ -443,8 +808,8 @@ void products(int n, int used, bool tabled = false) {
         }
         table.upload();
     }
-    k::moe(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
-           workspace.p, n, nullptr);
+    k::moe<G>(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), mid.p(), y.p(), out.p(),
+              workspace.p, n, routes, nullptr);
     mid.load();
     y.load();
     out.load();
@@ -462,34 +827,47 @@ void products(int n, int used, bool tabled = false) {
             }
             share.upload();
             ops::gguf::moe_local_experts(ids.p(), pairs, first, last, local.p(), nullptr);
-            k::expert_products(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
-                               first ? other.p() : held.p(), workspace.p, n, nullptr);
+            k::expert_products<G>(layer, share.p(), last - first, local.p(), x.p(), mid.p(),
+                                  first ? other.p() : held.p(), workspace.p, n, routes, nullptr);
         }
-        k::gather_rows(other.p(), held.p(), ids.p(), half, used, n, nullptr);
+        k::gather_rows<G>(other.p(), held.p(), ids.p(), half, used, n, routes, nullptr);
         held.load();
         expect(std::memcmp(held.host.data(), y.host.data(), held.host.size() * sizeof(B)) == 0,
                "expert-parallel rows differ from one table's");
     }
     const double mag[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
-    auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input) {
+    auto dot = [&](Array<unsigned char>& a, int expert, int row, int cols, const B* input,
+                   double* size = nullptr) {
         double z = 0;
         for (int i = 0; i < cols; ++i) {
             auto* p  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
             int code = (p[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
-            z += std::ldexp(mag[code % 8], int(p[0]) - 127) * (code >= 8 ? -1 : 1) *
-                 double(input[i]);
+            const double term = std::ldexp(mag[code % 8], int(p[0]) - 127) * double(input[i]);
+            z += code >= 8 ? -term : term;
+            if (size) { *size += std::abs(term); }
         }
         return z;
     };
-    if (n * selected < k::grouped_pairs) { cpu_rows(up, down, ids, x, y); }
+    // The release's activation of an up product s (vLLM's clamped_relu2): s rounded to BF16, the
+    // clamp 16 tanh(s / 16) rounded to BF16, its square rounded. FP32 sums within `slack` of s, and
+    // FP32's tanh within 1e-6 of the exact one, bound the value: an exact one away from rounding
+    // midpoints.
+    auto activated = [](double s, double slack, double side) {
+        const double t = 16 * std::tanh(std::max(0., rounded(s + side * slack)) / 16);
+        const double c = rounded(t * (1 + side * 1e-6));
+        return rounded(c * c);
+    };
+    if (n * routes < k::grouped_pairs) { cpu_rows<G>(up, down, ids, x, y, routes); }
     // Many pairs: a few rows of each, the down products from the stored up products.
     const int stride = n == 1 ? 1 : 61;
     for (int p = 0; p < pairs; ++p) {
         for (int i = p % stride; i < width; i += stride) {
-            double z =
-                16 *
-                std::tanh(std::max(0., dot(up, ids[p], i, latent, &x[p / selected * latent])) / 16);
-            close(mid[p * width + i], rounded(z * z), 2e-6, "expert up", .008);
+            double size    = 0;
+            const double s = dot(up, ids[p], i, latent, &x[p / routes * latent], &size);
+            const double v = float(mid[p * width + i]);
+            if (!(v >= activated(s, 1e-5 * size, -1) && v <= activated(s, 1e-5 * size, 1))) {
+                close(v, activated(s, 0, 0), 0, "expert up");
+            }
         }
         for (int i = p % stride; i < latent; i += stride) {
             close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,
@@ -498,15 +876,76 @@ void products(int n, int used, bool tabled = false) {
     }
     for (int t = 0; t < n; ++t) {
         std::vector<double> sum(latent);
-        for (int j = 0; j < selected; ++j) {
+        for (int j = 0; j < routes; ++j) {
             for (int i = 0; i < latent; ++i) {
-                sum[i] += double(y[(t * selected + j) * latent + i]) * w[t * selected + j];
+                sum[i] += double(y[(t * routes + j) * latent + i]) * w[t * routes + j];
             }
         }
         double rms =
             std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / latent + 1e-5);
         for (int i = 0; i < latent; ++i) {
             close(out[t * latent + i], sum[i] / rms * float(norm[i]), .002, "latent RMS", .01);
+        }
+    }
+    if (pairs < k::grouped_pairs) { return; }
+    if (!ops::current_device_fp8_mma()) {
+        if (ops::current_device_tier() == ops::DeviceTier::Ampere) {
+            int8_products<G>(layer, tabled ? table.p() : nullptr, up, down, ids, w, x, workspace,
+                             n, routes);
+        }
+        return;
+    }
+    // --fast-prefill's grouped call on a card with E4M3 tensor cores: each token's inputs as the
+    // nearest E4M3 values times its largest magnitude over 448, the up sums' activated BF16 values
+    // as the nearest E4M3 ones, and the down sums of those, from the same banks. The tensor cores'
+    // sums of E4M3 products may keep fewer bits than FP32: within 1e-3 of the magnitudes' sum.
+    Array<B> fast_mid(pairs * width), fast_y(pairs * latent), fast_out(n * latent);
+    k::moe<G>(layer, tabled ? table.p() : nullptr, ids.p(), w.p(), x.p(), fast_mid.p(), fast_y.p(),
+              fast_out.p(), workspace.p, n, routes, nullptr, true);
+    fast_mid.load();
+    fast_y.load();
+    const auto* middle = reinterpret_cast<const unsigned char*>(fast_mid.host.data());
+    std::vector<double> inputs(std::size_t(n) * latent);
+    for (int t = 0; t < n; ++t) {
+        float most = 0;
+        for (int i = 0; i < latent; ++i) { most = std::max(most, std::abs(float(x[t * latent + i]))); }
+        const float scale = most > 0 ? most / 448.f : 1.f, inverse = 1.f / scale;
+        for (int i = 0; i < latent; ++i) {
+            inputs[t * latent + i] =
+                e4m3_value(e4m3_rounded(float(x[t * latent + i]) * inverse)) * scale;
+        }
+    }
+    auto sum = [&](Array<unsigned char>& a, int expert, int row, int cols, auto value,
+                   double* size) {
+        double z = 0;
+        for (int i = 0; i < cols; ++i) {
+            auto* q  = a.host.data() + std::size_t(expert) * bytes + 17 * ((row * cols + i) / 32);
+            int code = (q[1 + i % 16] >> (i % 32 >= 16 ? 4 : 0)) & 15;
+            const double term = std::ldexp(mag[code % 8], int(q[0]) - 127) * value(i);
+            z += code >= 8 ? -term : term;
+            *size += std::abs(term);
+        }
+        return z;
+    };
+    for (int p = 0; p < pairs; ++p) {
+        const double* in = &inputs[std::size_t(p / routes) * latent];
+        for (int i = p % stride; i < width; i += stride) {
+            double size    = 0;
+            const double s = sum(up, ids[p], i, latent, [&](int c) { return in[c]; }, &size);
+            const int got  = middle[std::size_t(p) * width + i];
+            const int low  = e4m3_rounded(activated(s, 1e-3 * size, -1));
+            const int high = e4m3_rounded(activated(s, 1e-3 * size, 1));
+            if (!(got >= low && got <= high)) {
+                close(e4m3_value(got), e4m3_value(e4m3_rounded(activated(s, 0, 0))), 0,
+                      "E4M3 expert up");
+            }
+        }
+        for (int i = p % stride; i < latent; i += stride) {
+            double size    = 0;
+            const double s = sum(down, ids[p], i, width, [&](int c) {
+                return e4m3_value(middle[std::size_t(p) * width + c]);
+            }, &size);
+            close(fast_y[p * latent + i], rounded(s), 1e-3 * size, "E4M3 expert down", .008);
         }
     }
 }
@@ -566,10 +1005,11 @@ void fp8_row(const float* raw, const float* x, unsigned char* row) {
 
 // The DSA selection of each token's 2048 positions and the MQA over them in FP64, from the values
 // the cache holds (`cached`, cache_width a position) and the rounded index queries.
+template <class G>
 void check_attention(const std::vector<float>& cached, const std::vector<float>& query,
                      const std::vector<double>& q, Array<B>& iw, Array<int>& top, Array<B>& y,
                      int base, int n, double abs, double rel) {
-    constexpr int C = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QH = G::query_heads;
     for (int t = 0; t < n; ++t) {
         int p = base + t;
         std::vector<int> order(p + 1);
@@ -577,13 +1017,13 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
         if (p >= index_top) {
             std::vector<double> score(p + 1);
             for (int i = 0; i <= p; ++i) {
-                for (int h = 0; h < 4; ++h) {
+                for (int h = 0; h < H; ++h) {
                     double dot = 0;
                     for (int j = 0; j < 128; ++j) {
-                        dot += double(query[(t * 4 + h) * 128 + j]) *
+                        dot += double(query[(t * H + h) * 128 + j]) *
                                double(cached[std::size_t(i) * C + 512 + j]);
                     }
-                    score[i] += std::max(0., dot) * float(iw[t * 4 + h]);
+                    score[i] += std::max(0., dot) * float(iw[t * H + h]);
                 }
             }
             std::stable_sort(order.begin(), order.end(),
@@ -606,12 +1046,12 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
             expect(t != 1 || differ.empty(), "DSA ties keep the earliest positions");
             order = actual;
         }
-        for (int h = 0; h < 16; ++h) {
+        for (int h = 0; h < QH; ++h) {
             double z[256] = {}, sum = 0;
             for (int i : order) {
                 double dot = 0;
                 for (int j = 0; j < 256; ++j) {
-                    dot += double(q[(16 * t + h) * 256 + j]) *
+                    dot += double(q[(QH * t + h) * 256 + j]) *
                            double(cached[std::size_t(i) * C + j]);
                 }
                 double weight = std::exp(dot / 16);
@@ -621,7 +1061,7 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
                 }
             }
             for (int j = 0; j < 256; ++j) {
-                close(y[(16 * t + h) * 256 + j], z[j] / sum, abs, "MQA", rel);
+                close(y[(QH * t + h) * 256 + j], z[j] / sum, abs, "MQA", rel);
             }
         }
     }
@@ -629,15 +1069,16 @@ void check_attention(const std::vector<float>& cached, const std::vector<float>&
 
 // `fp8`: a target layer's E4M3 rows, else BF16 rows: a target layer's under --kv-dtype bf16
 // (`round_kv`), whose keys and values are rounded to E4M3, or the MTP layer's, whose are not.
+template <class G>
 void attention(int base, int n, bool fp8, bool round_kv) {
-    constexpr int C = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const int end = base + n, rows = n < 16 ? n : 32, row = fp8 ? k::fp8_row : k::bf16_row;
     Array<int> pos(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
-    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * row);
-    Array<B> q(n * 4096), keys(n * 256), v(n * 256), iq(n * 512), ik(n * 128), iw(n * 4),
-        y(n * 4096);
+    Array<B> q(n * QW), keys(n * 256), v(n * 256), iq(n * H * 128), ik(n * 128), iw(n * H),
+        y(n * QW);
     pos[0] = base;
     pos.upload();
     q.random(.25f);
@@ -651,7 +1092,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     v[3] = B(3e-5f), v[4] = B(-1e-5f), v[5] = B(-1e-7f);
     keys.upload();
     v.upload();
-    for (int i = 0; n > 1 && i < 4; ++i) { iw[4 + i] = B(0.f); }
+    for (int i = 0; n > 1 && i < H; ++i) { iw[H + i] = B(0.f); }
     iw.upload();
     // The values each position holds: earlier positions random, rounded as their layer stores them.
     std::vector<float> cached(std::size_t(end) * C);
@@ -676,7 +1117,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
     k::Attention a{q.p(), keys.p(), v.p(), iq.p(), ik.p(), iw.p(), y.p(), scores.p(), top.p()};
     a.form     = fp8 ? KvForm::Exact : KvForm::Bf16;
     a.round_kv = round_kv;
-    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    k::attend<G>(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
     cache.load();
@@ -703,7 +1144,7 @@ void attention(int base, int n, bool fp8, bool round_kv) {
                std::string(fp8 ? "E4M3" : round_kv ? "rounded BF16" : "BF16") + " cache row of token " +
                    std::to_string(t));
     }
-    check_attention(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
+    check_attention<G>(cached, query, std::vector<double>(q.host.begin(), q.host.end()), iw, top, y,
                     base, n, 2e-6, .004);
 }
 
@@ -775,16 +1216,17 @@ struct RowError {
 // call's by attend. Decoded on the host, each row's keys and values stay within the coding's
 // bounds of the E4M3-rounded originals, its index keys are their exact E4M3 codes, and the
 // attention over the decoded values matches the FP64 oracle.
+template <class G>
 void coded_attention(KvForm form, const char* name, int base, int n, double key_bound,
                      double value_bound) {
-    constexpr int C        = k::cache_width;
+    constexpr int C = k::cache_width, H = G::index_heads, QW = G::query_heads * 256;
     const RowLayout layout = row_layout(form);
     const int end = base + n, rows = n < 16 ? n : 32;
     Array<int> pos(1), first(1), top(n * index_top);
     Array<unsigned> scores(std::size_t(rows) * k::index_stride(end));
-    Array<float> parts(std::size_t(n) * k::attention_parts);
+    Array<float> parts(std::size_t(n) * k::attention_parts<G>);
     Array<unsigned char> cache(std::size_t(end) * layout.bytes);
-    Array<B> q(n * 4096), iq(n * 512), iw(n * 4), y(n * 4096), keys(std::size_t(end) * 256),
+    Array<B> q(n * QW), iq(n * H * 128), iw(n * H), y(n * QW), keys(std::size_t(end) * 256),
         v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
     q.random(.25f);
     iq.random();
@@ -803,7 +1245,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     first.upload();
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
-    k::draft_cache(early, cache.p(), first.p(), base, nullptr);
+    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
     pos[0] = base;
     pos.upload();
     k::Attention a{q.p(),
@@ -816,7 +1258,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
                    scores.p(),
                    top.p()};
     a.form = form;
-    k::attend(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
+    k::attend<G>(a, cache.p(), pos.p(), end, rows, parts.p(), n, nullptr);
     top.load();
     y.load();
     cache.load();
@@ -892,12 +1334,13 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
         unrotate(turned);
         for (double& z : turned) { z *= 2; }
     }
-    check_attention(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
+    check_attention<G>(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
 }
 
+template <class G>
 void draft() {
     // At a chunk boundary the first pair uses the preceding target's final row.
-    constexpr int n = 3;
+    constexpr int n = 3, hidden = G::hidden;
     Array<B> table(n * hidden), h(n * hidden), prior(hidden), we(hidden), wh(hidden),
         paired(2 * n * hidden), sum(n * hidden), out(n * hidden);
     Array<int> ids(n);
@@ -908,8 +1351,8 @@ void draft() {
     wh.random();
     ids.host = {2, 0, 1};
     ids.upload();
-    k::draft_input(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
-    k::residual_norm(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
+    k::draft_input<G>(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
+    k::residual_norm<G>(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
     out.load();
     sum.load();
     paired.load();
@@ -995,6 +1438,146 @@ void pixtral() {
     }
 }
 
+// The kernels each geometry compiles; `wide`: Nano's widest expert call too.
+// A write that removes LoRA directions (kernels::Directions): the rows of a sequence with a
+// nonzero scale write u' + extra for u' = u - sum_e scale(owner_e) f_e (d_e . u) d_e, u the
+// update and extra the routed experts' sum, which keeps its directions; the rows of a sequence
+// whose scales are all zero write what the plain write writes, bit for bit, and a read in the same
+// pass reads the written streams. `owners` gives each direction's adapter.
+template <class G>
+void steered_write(const std::vector<int>& owners, int adapters, int n, int row_width,
+                   unsigned routed = 0) {
+    constexpr int hidden = G::hidden;
+    const int count      = int(owners.size());
+    // A generator of its own, so that the tests after this one draw what they drew without it.
+    std::mt19937 own(std::uint32_t(count * 1000 + n));
+    Array<B> logit(3), write(3), keep(3), norm(hidden), x(n * hidden), y(n * hidden),
+        plain_out(n * hidden), steered_out(n * hidden);
+    Array<float> streams(3 * hidden * n), unit(count * hidden), factor(count), scales(3 * adapters);
+    Array<int> owner(count), rows((n + row_width - 1) / row_width);
+    for (Array<B>* a : {&logit, &write, &keep, &norm, &x, &y}) { a->random(1.f, own); }
+    streams.random(1.f, own);
+    unit.random(.03f, own);
+    factor.random(1.5f, own);
+    for (int e = 0; e < count; ++e) { owner[e] = owners[std::size_t(e)]; }
+    owner.upload();
+    // Sequence 0 runs adapter 0 at 1 and the others at -0.5, sequence 1 nothing, sequence 2
+    // adapter 0 at 0.5 and the others at 1.25.
+    for (int a = 0; a < adapters; ++a) {
+        scales[a]                = a == 0 ? 1.f : -.5f;
+        scales[adapters + a]     = 0.f;
+        scales[2 * adapters + a] = a == 0 ? .5f : 1.25f;
+    }
+    scales.upload();
+    for (std::size_t r = 0; r < rows.host.size(); ++r) { rows[int(r)] = int(r % 3); }
+    rows.upload();
+    Array<float> plain(streams.host.size()), steered(streams.host.size());
+    plain.host = steered.host = streams.host;
+    plain.upload();
+    steered.upload();
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Directions d{unit.p(), factor.p(), owner.p(), count, scales.p(),
+                          adapters, rows.p(),   row_width, routed};
+    k::connect<G>(plain.p(), {&c, x.p(), y.p()}, {{logit.p(), norm.p(), plain_out.p()}}, n,
+                  nullptr);
+    k::connect<G>(steered.p(), {&c, x.p(), y.p(), &d}, {{logit.p(), norm.p(), steered_out.p()}},
+                  n, nullptr);
+    plain.load();
+    steered.load();
+    plain_out.load();
+    steered_out.load();
+    for (int t = 0; t < n; ++t) {
+        const std::size_t row = std::size_t(t) * 3 * hidden;
+        const int sequence    = rows[t / row_width];
+        if (sequence == 1) {
+            expect(std::memcmp(&plain.host[row], &steered.host[row], 3 * hidden * sizeof(float)) ==
+                           0 &&
+                       std::memcmp(&plain_out.host[std::size_t(t) * hidden],
+                                   &steered_out.host[std::size_t(t) * hidden],
+                                   hidden * sizeof(B)) == 0,
+                   "a row whose scales are zero writes and reads what the plain write does");
+            continue;
+        }
+        std::vector<double> coefficient(std::size_t(count), 0.0);
+        for (int e = 0; e < count; ++e) {
+            double dot = 0.0;
+            for (int i = 0; i < hidden; ++i) {
+                dot += double(unit[e * hidden + i]) *
+                       (double(x[t * hidden + i]) +
+                        ((routed & (1U << e)) ? double(y[t * hidden + i]) : 0.0));
+            }
+            coefficient[std::size_t(e)] =
+                double(scales[sequence * adapters + owner[e]]) * double(factor[e]) * dot;
+        }
+        for (int i = 0; i < hidden; ++i) {
+            double v = double(x[t * hidden + i]);
+            for (int e = 0; e < count; ++e) {
+                v -= coefficient[std::size_t(e)] * double(unit[e * hidden + i]);
+            }
+            v += double(y[t * hidden + i]);
+            for (int s = 0; s < 3; ++s) {
+                const double expected = streams[int(row) + s * hidden + i] *
+                                            (1 - .1 * sigmoid(-float(keep[s]))) +
+                                        2 * sigmoid(float(write[s])) * v;
+                close(steered[int(row) + s * hidden + i], expected, 2e-5, "steered write", 2e-5);
+            }
+        }
+    }
+}
+
+template <class G>
+void geometry(bool wide_calls) {
+    wide<G>(1, true);
+    wide<G>(5, true);
+    wide<G>(3, false);
+    steered_write<G>({0, 0, 0, 1}, 2, 6, 1, 7U);      // full Nano edit plus a shared-only direction
+    steered_write<G>({0, 0, 0}, 1, 5, 1);             // the rank-3 edit of one adapter
+    steered_write<G>({0, 0, 0, 1, 1, 1, 1}, 2, 7, 2); // two adapters at one site
+    steered_write<G>({0}, 1, 4, 4);                   // one prompt chunk's rows of one sequence
+    recurrent<G>({3, 2});
+    recurrent<G>({130, 5, 97});
+    for (int routes : {1, 4, selected, most_selected}) { routing<G>(routes); }
+    products<G>(1, selected);
+    products<G>(6, 14);
+    products<G>(190, 14);
+    products<G>(6, 14, true);
+    products<G>(190, 14, true);
+    // Blocks four to seven binades below their group's largest, which the int8 route rounds, and
+    // lower ones, which it drops.
+    products<G>(190, 14, true, selected, 12);
+    products<G>(wide_calls ? 2048 : 400, 40, true);
+    // --experts-per-token: fewer and more experts a token than the trained ten.
+    products<G>(1, 6, false, 4);
+    products<G>(1, most_selected + 3, false, most_selected);
+    products<G>(9, most_selected + 3, true, most_selected);
+    products<G>(12, most_selected + 3, true, most_selected);
+    products<G>(190, 14, true, 4);
+    const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
+    for (const auto [fp8, round_kv] : rows) {
+        attention<G>(100, 2, fp8, round_kv); // pieces past the positions stay empty
+        attention<G>(index_top + 500, 1, fp8, round_kv);
+        attention<G>(30000, 3, fp8, round_kv);
+        attention<G>(index_top - 1, 5, fp8, round_kv);
+        attention<G>(index_top - 20, 41, fp8, round_kv);
+        attention<G>(6000, 17, fp8, round_kv);
+        attention<G>(21003, 34, fp8, round_kv);
+    }
+    for (const auto& [form, name, key_bound, value_bound] :
+         {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
+          std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
+          std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
+          std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
+          std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
+          std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
+        coded_attention<G>(form, name, 100, 2, key_bound, value_bound);
+        coded_attention<G>(form, name, index_top + 500, 1, key_bound, value_bound);
+        coded_attention<G>(form, name, index_top - 1, 5, key_bound, value_bound);
+        coded_attention<G>(form, name, 6000, 17, key_bound, value_bound);
+    }
+    draft<G>();
+    std::cout << G::name << " kernels passed\n";
+}
+
 } // namespace
 
 std::string fp8_rows_mismatch(); // test_fp8_rows.cu
@@ -1004,19 +1587,24 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        wide();
-        recurrent({3, 2});
-        recurrent({130, 5, 97});
-        for (int n : {1, 2, 3, 7}) {
-            for (bool codes : {false, true}) { projections(n, n == 3 ? 768 : 3072, codes); }
+        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
+        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
+        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
+                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
+            for (int form : {0, 1, 2}) { projections(n, cols, form); }
         }
         decoded(1001, 3072);
         decoded(64, 12288);
+        decoded8(1001, 3072);
+        decoded8(64, 12288);
+        q8_rows(4096 * 33);
         wide_products(1400, 3072, 9, true);
         wide_products(3001, 3072, 70, false);
         wide_products(350, 12288, 700, false);
         wide_products(1152, 588, 130, false);
+        wide_products(1400, 5632, 9, true);
         if (k::fp16_products()) {
+            wide_products(1400, 5632, 9, true, true);
             wide_products(1400, 3072, 9, true, true);
             wide_products(3001, 3072, 70, false, true);
             wide_products(350, 12288, 700, false, true);
@@ -1024,39 +1612,12 @@ int main() {
             wide_products(5500, 3072, 2048, false, true);
             wide_products(700, 12288, 1500, true, true);
         }
-        routing();
-        products(1, selected);
-        products(6, 14);
-        products(190, 14);
-        products(6, 14, true);
-        products(190, 14, true);
-        products(2048, 40, true);
         if (const std::string why = fp8_rows_mismatch(); !why.empty()) {
             throw std::runtime_error(why);
         }
-        const std::pair<bool, bool> rows[] = {{true, true}, {false, true}, {false, false}};
-        for (const auto [fp8, round_kv] : rows) {
-            attention(100, 2, fp8, round_kv); // pieces past the positions stay empty
-            attention(index_top + 500, 1, fp8, round_kv);
-            attention(30000, 3, fp8, round_kv);
-            attention(index_top - 1, 5, fp8, round_kv);
-            attention(index_top - 20, 41, fp8, round_kv);
-            attention(6000, 17, fp8, round_kv);
-            attention(21003, 34, fp8, round_kv);
-        }
-        for (const auto& [form, name, key_bound, value_bound] :
-             {std::tuple{KvForm::K8v4, "k8v4", 1e-9, .12},
-              std::tuple{KvForm::Nvfp4, "nvfp4", .12, .12},
-              std::tuple{KvForm::Rk8v4, "rk8v4", 8e-3, .12},
-              std::tuple{KvForm::Rk4v4, "rk4v4", .13, .12},
-              std::tuple{KvForm::Rk4v4E8, "rk4v4-e8", .2, .12},
-              std::tuple{KvForm::Rk2v4E8, "rk2v4-e8", .57, .12}}) {
-            coded_attention(form, name, 100, 2, key_bound, value_bound);
-            coded_attention(form, name, index_top + 500, 1, key_bound, value_bound);
-            coded_attention(form, name, index_top - 1, 5, key_bound, value_bound);
-            coded_attention(form, name, 6000, 17, key_bound, value_bound);
-        }
-        draft();
+        single_expert_scales();
+        geometry<Nano>(true);
+        geometry<Flash>(false);
         pixtral();
         std::cout << "Mistral 5 wide residual, GDP, MoE, DSA, MTP and Pixtral passed\n";
         return 0;

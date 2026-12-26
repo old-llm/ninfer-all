@@ -227,6 +227,19 @@ int test_structured_output() {
                       "JSON mode reaches Engine");
     failures += check(semantics(generation).enable_thinking == false,
                       "JSON mode disables thinking default");
+    const auto check_effort = [&](Json request) {
+        ServeOptions server;
+        server.default_reasoning_effort = RequestedReasoningEffort::High;
+        const auto implied = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(implied.enable_thinking == false && !implied.reasoning_effort,
+                          "structured default takes precedence over server effort");
+        request["reasoning_effort"] = "high";
+        const auto explicit_high = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(explicit_high.enable_thinking == true &&
+                              explicit_high.reasoning_effort == ninfer::ReasoningEffort::High,
+                          "structured request keeps explicit high effort");
+    };
+    check_effort(body);
     const auto json_prompt = prompt(generation);
     failures += check(json_prompt.messages.front().role == ninfer::ChatRole::System &&
                           json_prompt.messages.front().parts.back().text.find("raw JSON") !=
@@ -269,6 +282,7 @@ int test_structured_output() {
                                              {"required", Json::array({"x"})},
                                              {"additionalProperties", false}}}}}};
     generation = parse(body).generation;
+    check_effort(body);
     failures += check(prompt(generation)
                               .messages.front()
                               .parts.back()
@@ -1417,6 +1431,16 @@ int test_aggregate_response() {
     const Json slotted = Json::parse(make_chat_completion_response(identity(), retained));
     failures += check(slotted["id_slot"] == 3 && slotted["session_digest"] == "0123456789abcdef",
                       "aggregate response omits the retained slot identity");
+    GenerationOutcome malformed = outcome;
+    malformed.text              = "\xC0" "a";
+    const Json replaced = Json::parse(make_chat_completion_response(identity(), malformed));
+    failures += check(replaced["choices"][0]["message"]["content"] == "\xEF\xBF\xBD" "a",
+                      "a completion with bytes that are not UTF-8 failed to render");
+    ApiError unreadable;
+    unreadable.message = "bad \xC0";
+    failures += check(Json::parse(make_error_body(unreadable))["error"]["message"] ==
+                          "bad \xEF\xBF\xBD",
+                      "an error with bytes that are not UTF-8 failed to render");
 
     outcome.text.clear();
     outcome.tool_calls.push_back(ninfer::GeneratedToolCall{

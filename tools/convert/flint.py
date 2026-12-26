@@ -8,6 +8,9 @@ the GGUF's blocks row for row, as stored: a row of the artifact is byte for byte
 llama.cpp stores the experts' gate and up projections as two banks; the artifact interleaves them
 per expert ([gate rows; up rows] of expert 0, then expert 1, ...), which moves whole rows only.
 The router (BF16 in the GGUF), the norms and the sinks are FP32 vectors.
+An NVFP4 GGUF (Recursive's) multiplies each matrix's products by a factor of its own, and each
+expert's by one a projection: the config names the matrices' (`matrix_multipliers`), and
+`moe/expert_scales` holds an expert's gate, up and down factors.
 
     python -m tools.convert --model HF_DIR --recipe flint_gguf \\
         --source gguf=flint-preview-UD-Q4_K_XL.gguf --out flint-preview-UD-Q4_K_XL.ninfer
@@ -24,14 +27,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import block_source
-from .methods import cast_direct, import_encoded
+from .gguf_blocks import (GGML_NVFP4, assign_matrix, expert_factors, expert_gate_up, fp32_source,
+                          matrix_factor, matrix_source, with_stored_experts)
+from .methods import cast_direct
 from .resources import token_domain
 from .sources.gguf import GGUFFile
-from .sources.logical import EncodedRows, LogicalSource, array_source, select_rows
-from .ternary import rows
+from .sources.logical import LogicalSource, array_source
 
 ARCHITECTURES = ("FlintForCausalLM",)
 RESOURCES = (
@@ -166,73 +168,23 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
     return references, payloads, count, special
 
 
-def _direct(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
-    """F32 as stored, BF16 and F16 widened exactly."""
-
-    info = gguf.info(tensor)
-    if info.type_name not in ("F32", "BF16", "F16"):
-        raise ValueError(f"{tensor}: expected a float vector or matrix, found {info.type_name}")
-    values = gguf.read_direct(tensor).astype(np.float32).reshape(shape)
-    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
-
-
-def _matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
-    info = gguf.info(tensor)
-    if info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{tensor}: expected ggml block rows, found {info.type_name}")
-    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
-    if stored != shape:
-        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    return block_source(gguf, tensor, shape, rows())
-
-
-def _stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
-    """The rows of `parts` one after the other."""
-
-    k = parts[0].shape[1]
-    if any(len(p.shape) != 2 or p.shape[1] != k for p in parts):
-        raise ValueError(f"{label}: stacked parts must be matrices of one width")
-    starts = np.cumsum([0] + [p.shape[0] for p in parts]).tolist()
-
-    def pieces(begin: int, end: int):
-        for part, low, high in zip(parts, starts, starts[1:]):
-            a, b = max(begin, low), min(end, high)
-            if a < b:
-                yield part, a - low, b - low
-
-    def values(begin: int, end: int) -> torch.Tensor:
-        first, last = begin // k, -(-end // k)
-        flat = torch.cat([p.values(a * k, b * k) for p, a, b in pieces(first, last)])
-        return flat[begin - first * k:end - first * k]
-
-    def encoded(begin: int, end: int) -> EncodedRows:
-        blocks = [p.read_encoded(a, b) for p, a, b in pieces(begin, end)]
-        if len({b.format for b in blocks}) != 1:
-            raise ValueError(f"{label}: stacked parts are stored in different formats")
-        if len(blocks) == 1:
-            return blocks[0]
-        return EncodedRows(blocks[0].format, torch.cat([b.codes for b in blocks]),
-                           torch.cat([b.scales for b in blocks]))
-
-    return LogicalSource((starts[-1], k), label, values, encoded)
-
-
-def expert_gate_up(gguf: GGUFFile, layer: int, experts: int, width: int,
-                   hidden: int) -> LogicalSource:
-    """`ffn_gate_exps` and `ffn_up_exps` of a block as one bank, each expert's gate rows followed by
-    its up rows."""
+def expert_banks(gguf: GGUFFile, layer: int, experts: int, width: int,
+                 hidden: int) -> list[tuple[str, int, LogicalSource]]:
+    """A block's `ffn_gate_exps` and `ffn_up_exps`: the bank `gate_up` of every expert's gate and up
+    rows (the name, an expert's rows, the source), or `gate` and `up` where the GGUF stores them in
+    different formats."""
 
     g = f"blk.{layer}."
-    gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden))
-    up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, hidden))
-    if gguf.info(g + "ffn_gate_exps.weight").type_id != gguf.info(g + "ffn_up_exps.weight").type_id:
-        raise ValueError(f"{g}: expert gate and up banks are stored in different formats")
-    both = _stacked([gate, up], f"{g}ffn_gate_exps+ffn_up_exps")
-    up_base = experts * width
-    spans = []
-    for e in range(experts):
-        spans += [(e * width, (e + 1) * width), (up_base + e * width, up_base + (e + 1) * width)]
-    return select_rows(both, tuple(spans))
+    gate = matrix_source(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden), scaled=True)
+    up = matrix_source(gguf, g + "ffn_up_exps.weight", (experts * width, hidden), scaled=True)
+    both = expert_gate_up(gate, up, f"{g}ffn_gate_exps+ffn_up_exps", experts, width)
+    if both is None:
+        if expert_factors(gguf, (g + "ffn_gate_exps.weight", g + "ffn_up_exps.weight",
+                                 g + "ffn_down_exps.weight"), experts) is not None:
+            raise ValueError(f"{g}ffn_gate_exps: NVFP4 experts with factors need gate and up rows "
+                             "in one format")
+        return [("gate", width, gate), ("up", width, up)]
+    return [("gate_up", 2 * width, both)]
 
 
 def build_model(base, gguf: GGUFFile, *, resource_overrides=None):
@@ -240,7 +192,8 @@ def build_model(base, gguf: GGUFFile, *, resource_overrides=None):
 
     from .model import Model, Parameter
 
-    config = text_config(base.config)
+    config = with_stored_experts(text_config(base.config), gguf, "flint.expert_count",
+                                 "num_experts", "num_experts_per_tok")
     validate(gguf, config)
     h, vocab = config["hidden_size"], config["vocab_size"]
     references, payloads, count, special = _load_resources(
@@ -248,18 +201,34 @@ def build_model(base, gguf: GGUFFile, *, resource_overrides=None):
     model = Model({"text": {"config": config, "resources": references}}, resources=payloads,
                   token_count=count, special_token_ids=special)
 
+    multipliers = {}
+
     def matrix(name, tensor, shape, inputs=(), source=None):
-        model.add(Parameter(name, shape, source or _matrix(gguf, tensor, shape),
-                            inputs=tuple(inputs)))
+        if source is None:
+            source = matrix_source(gguf, tensor, shape, scaled=bool(inputs))
+            factor = matrix_factor(gguf, tensor) if inputs else None
+            if factor is not None:
+                multipliers[name] = factor
+        model.add(Parameter(name, shape, source, inputs=tuple(inputs)))
 
     def vector(name, tensor, shape):
-        model.add(Parameter(name, shape, _direct(gguf, tensor, shape), direct_format="fp32"))
+        model.add(Parameter(name, shape, fp32_source(gguf, tensor, shape), direct_format="fp32"))
 
     matrix("text/token_embedding", "token_embd.weight", (vocab, h))
     matrix("text/output_head", "output.weight", (vocab, h), ("text/final_hidden",))
     vector("text/final_norm", "output_norm.weight", (h,))
     heads, kv_heads, d = (config["num_attention_heads"], config["num_key_value_heads"],
                           config["head_dim"])
+    e = config["num_experts"]
+    factors = {}
+    for i in range(config["dense_layers"], config["num_hidden_layers"]):
+        banks = tuple(f"blk.{i}.ffn_{bank}_exps.weight" for bank in ("gate", "up", "down"))
+        factors[i] = expert_factors(gguf, banks, e)
+        if factors[i] is not None and any(gguf.info(b).type_id != GGML_NVFP4 for b in banks):
+            raise ValueError(f"block {i}: experts with factors must store gate, up and down in NVFP4")
+    scaled = [i for i, table in factors.items() if table is not None]
+    if scaled:
+        config["expert_scales"] = scaled
     for i in range(config["num_hidden_layers"]):
         g, p = f"blk.{i}.", f"text/layers/{i}/"
         a = p + "attention/"
@@ -278,23 +247,30 @@ def build_model(base, gguf: GGUFFile, *, resource_overrides=None):
             matrix(p + "mlp/up", g + "ffn_up.weight", (width, h), (p + "mlp_input",))
             matrix(p + "mlp/down", g + "ffn_down.weight", (h, width), (p + "mlp_product",))
             continue
-        e, w = config["num_experts"], config["moe_intermediate_size"]
+        w = config["moe_intermediate_size"]
         s = config["shared_expert_intermediate_size"]
         m = p + "moe/"
         vector(m + "router", g + "ffn_gate_inp.weight", (e, h))
-        matrix(m + "gate_up", None, (e * 2 * w, h), (m + "input",),
-               expert_gate_up(gguf, i, e, w, h))
-        matrix(m + "down", g + "ffn_down_exps.weight", (e * h, w), (m + "product",))
+        for name, rows, source in expert_banks(gguf, i, e, w, h):
+            matrix(m + name, None, (e * rows, h), (m + "input",), source)
+        matrix(m + "down", None, (e * h, w), (m + "product",),
+               matrix_source(gguf, g + "ffn_down_exps.weight", (e * h, w), scaled=True))
+        if factors[i] is not None:
+            model.add(Parameter(m + "expert_scales", (e, 3), array_source(
+                torch.from_numpy(factors[i]), g + "ffn_{gate,up,down}_exps.scale"), direct_format="fp32"))
         matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (s, h), (m + "input",))
         matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))
         matrix(m + "shared_down", g + "ffn_down_shexp.weight", (h, s), (m + "shared_product",))
+    if multipliers:
+        config["matrix_multipliers"] = multipliers
     return model
 
 
 def flint_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks; vectors are FP32. Q, K and V of a block share one parent
-    when the GGUF stores them in one format, as do the dense MLP's and the shared expert's gate and
-    up rows."""
+    """Every matrix keeps its GGUF blocks, or its BF16 values where the GGUF stores floating-point words;
+    vectors are FP32. Q, K and V of a block share one parent
+    when the GGUF stores them in one format with one factor, as do the dense MLP's and the shared
+    expert's gate and up rows."""
 
     if model.config.get("architectures") != list(ARCHITECTURES):
         raise ValueError("the flint_gguf recipe requires a Flint model")
@@ -303,10 +279,12 @@ def flint_gguf(model, recipe, sources):
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
             continue
-        fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-        recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                      **({"activation_policy": "AllowA8"} if parameter.projection else {}))
+        formats[name] = assign_matrix(recipe, name, parameter.source,
+                                      "AllowA8" if parameter.projection else None)
     config = model.config
+    factors = config.get("matrix_multipliers", {})
+    for name in formats:
+        formats[name] = (formats[name], factors.get(name))
     for i in range(config["num_hidden_layers"]):
         p = f"text/layers/{i}/"
         a = p + "attention/"
@@ -315,9 +293,8 @@ def flint_gguf(model, recipe, sources):
             recipe.group(group)
         pair = ([p + "mlp/gate", p + "mlp/up"] if i < config["dense_layers"]
                 else [p + "moe/shared_gate", p + "moe/shared_up"])
-        if formats[pair[0]] != formats[pair[1]]:
-            raise ValueError(f"{p}: gate and up are stored in different formats")
-        recipe.group(pair)
+        if formats[pair[0]] == formats[pair[1]]:
+            recipe.group(pair)
 
 
 RECIPES = {"flint_gguf": flint_gguf}

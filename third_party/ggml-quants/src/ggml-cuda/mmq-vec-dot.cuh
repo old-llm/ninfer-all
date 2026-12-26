@@ -8,7 +8,7 @@ using namespace ggml_cuda_mma;
 #include "mmq.cuh"
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_0_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -25,6 +25,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -70,7 +71,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_1_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -87,6 +88,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -120,7 +122,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -137,6 +139,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -151,9 +154,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+// NInfer: `shared` reads an activation whose 128-value blocks each hold one scale (ggml_cuda_mmq_shares_scales): a
+// half's products add up over its 128 values before that scale multiplies them once.
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bool shared = false>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
-    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+    const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  8, int, input_layout>        tile_A;
@@ -249,13 +254,19 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
                 const int k0 = k00 + k01;
 
-                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                // NInfer: all four PTQ1_0 slices use one scale. Keep (dot * dA) * dB
+                // per slice. Moving dA outside their sum changes FP32 rounding.
+                const int scale = type == GGML_TYPE_PTQ1_0 ? k00/MMQ_TILE_NE_K : k0/QI8_0;
+                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + scale];
             }
         }
     }
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        float half_sum[shared ? ntx : 1][tile_C::ne] = {{0.0f}};
+        int   half_int[shared ? ntx : 1][tile_C::ne] = {{0}};
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             tile_B B;
@@ -263,6 +274,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
 
+            if (!shared)
 #pragma unroll
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
@@ -281,7 +293,29 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    if constexpr (!shared) {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    } else if constexpr (type == GGML_TYPE_PTQ1_0) {
+                        half_int[n][l] += C.x[l];
+                    } else {
+                        half_sum[n][l] += C.x[l]*dA[n][l/2][k01/QI8_0];
+                    }
+                }
+            }
+        }
+        if constexpr (shared) {
+            float dB[tile_C::ne/2];
+#pragma unroll
+            for (int l = 0; l < tile_C::ne/2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+                dB[l] = ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 ? y_df[j*MMQ_TILE_Y_K] : __low2float(y_ds[j*MMQ_TILE_Y_K]);
+            }
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    if constexpr (type == GGML_TYPE_PTQ1_0) { half_sum[n][l] = half_int[n][l]*dA[n][l/2][0]; }
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += half_sum[n][l]*dB[l%2];
                 }
             }
         }
@@ -291,7 +325,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -308,6 +342,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -322,8 +357,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  8, int, input_layout>        tile_A;
@@ -420,6 +455,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        float half_sum[shared ? ntx : 1][tile_C::ne] = {{0.0f}};
+        float dB[tile_C::ne/2];
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
             tile_B   B;
@@ -432,6 +470,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int j = j0 + tile_C::get_j(l);
 
                 dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                if (k01 == 0) { dB[l] = dsB[l].x; }
             }
 
 #pragma unroll
@@ -441,8 +480,21 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].x*dsB[l%2].x*C.x[l];
+                    if constexpr (shared) {
+                        half_sum[n][l] += dmA[n][l/2][k01/QI8_1].x*C.x[l];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].x*dsB[l%2].x*C.x[l];
+                    }
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].y*dsB[l%2].y;
+                }
+            }
+        }
+        if constexpr (shared) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += half_sum[n][l]*dB[l%2];
                 }
             }
         }
@@ -452,7 +504,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // Used for NVFP4, Q3_K, IQ2_S, and IQ2_XS
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -469,6 +521,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -486,8 +539,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 // Used for Q3_K, IQ2_S, and IQ2_XS:
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  4, int, input_layout>        tile_A;
@@ -559,6 +612,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 
     tile_A  A[ntx][8];
     float  dA[ntx][tile_C::ne/2][8];
+    int    fA[ntx][tile_C::ne/2][8]; // shared: the integer factors, and the block's scale / 8 in dA[n][l][0]
 
 #pragma unroll
     for (int n = 0; n < ntx; ++n) {
@@ -577,13 +631,22 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
                 const int k0 = k00 + k01;
 
-                dA[n][l][k01/4] = x_df[i*sram_stride + k0/4];
+                if constexpr (shared) {
+                    const int word  = __float_as_int(x_df[i*sram_stride + k0/4]);
+                    fA[n][l][k01/4] = short(word);
+                    if (k01 == 0) { dA[n][l][0] = ggml_cuda_mmq_half(uint32_t(word) >> 16)/8; }
+                } else {
+                    dA[n][l][k01/4] = x_df[i*sram_stride + k0/4];
+                }
             }
         }
     }
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        int   half_sum[shared ? ntx : 1][tile_C::ne] = {{0}};
+        float dB_half[tile_C::ne/2];
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
             tile_B B[2];
@@ -598,6 +661,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
                 const int j = j0 + tile_C::get_j(l);
 
                 dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                if (k01 == 0) { dB_half[l] = dB[l]; }
             }
 
 #pragma unroll
@@ -608,7 +672,20 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(C[0].x[l]*dA[n][l/2][k01/4 + 0] + C[1].x[l]*dA[n][l/2][k01/4 + 1]);
+                    if constexpr (shared) {
+                        half_sum[n][l] += C[0].x[l]*fA[n][l/2][k01/4 + 0] + C[1].x[l]*fA[n][l/2][k01/4 + 1];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(C[0].x[l]*dA[n][l/2][k01/4 + 0] + C[1].x[l]*dA[n][l/2][k01/4 + 1]);
+                    }
+                }
+            }
+        }
+        if constexpr (shared) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += float(half_sum[n][l])*(dA[n][l/2][0]*dB_half[l%2]);
                 }
             }
         }
@@ -620,7 +697,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -634,6 +711,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     float2 y_df[J/nwarps];
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += nwarps) {
+        if (j0 > j_max) { break; }
         const int j = j0 + threadIdx.y;
 
         y_df[j0/nwarps] = __half22float2(y_ds[j*MMQ_TILE_Y_K]);
@@ -645,6 +723,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -668,6 +747,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -685,7 +765,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q2_K_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  4, int, input_layout>        tile_A;
@@ -808,6 +888,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
         float2 dB[tile_C::ne/2];
 
 #pragma unroll
@@ -880,7 +961,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q3_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -898,6 +979,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -915,7 +997,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q4_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -933,6 +1015,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -950,7 +1033,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -968,6 +1051,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -985,7 +1069,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
     constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
@@ -1003,6 +1087,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
         for (int j0 = 0; j0 < J; j0 += nwarps) {
+            if (j0 > j_max) { break; }
             const int j = j0 + threadIdx.y;
 
 #pragma unroll
@@ -1019,8 +1104,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+template <ggml_type type, int J, bool fallback, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
     typedef tile<16,  4, int, input_layout>        tile_A;
@@ -1134,7 +1219,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
-        float tmp[ntx][tile_C::ne] = {{0.0f}};
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        std::conditional_t<shared, int, float> tmp[ntx][tile_C::ne] = {{0}};
+        float dB_half[tile_C::ne/2];
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
@@ -1150,6 +1237,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int j = j0 + tile_C::get_j(l);
 
                 dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                if (k01 == 0) { dB_half[l] = dB[l]; }
             }
 
 #pragma unroll
@@ -1160,7 +1248,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    tmp[n][l] += (C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1])*dB[l%2];
+                    if constexpr (shared) {
+                        tmp[n][l] += C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1];
+                    } else {
+                        tmp[n][l] += (C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1])*dB[l%2];
+                    }
                 }
             }
         }
@@ -1169,7 +1261,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
-                sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*dA[n][l/2];
+                if constexpr (shared) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*(dA[n][l/2]*dB_half[l%2]);
+                } else {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*dA[n][l/2];
+                }
             }
         }
     }
@@ -1186,7 +1282,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 // m16n8k64 MMA call; only the PTX kind (scale_vec::2X ue8m0 vs scale_vec::4X ue4m3)
 // and the per-type stride constant differ.
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_fp4_fp4_mma(
-        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00) {
+        const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 
     typedef tile<16, 8, int>   tile_A;
     typedef tile<8,  8, int>   tile_B;
@@ -1225,6 +1321,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx * tile_C::J) {
+        if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
         tile_B   B[nfrags];
         uint32_t scaleB[nfrags];
 

@@ -44,8 +44,11 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down; // without expert parallelism
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::optional<WeightId> expert_scales; // [E][3] FP32: an expert's gate, up and down factors
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
-    std::vector<WeightId> gate_up_shares, down_shares;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
 };
 
 struct LayerWeights {
@@ -67,6 +70,10 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning; // which experts those bytes hold
     // Expert parallelism (`--tensor-parallel`): each device rank's relative share of every MoE
     // block's routed experts; empty for one device. Everything else stays on rank 0, and the

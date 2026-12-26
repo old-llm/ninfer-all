@@ -3,6 +3,8 @@
 #include "core/weight.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
+#include "models/expert_parallel.h"
+#include "models/expert_profile.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "ninfer/model_enums.h"
@@ -10,7 +12,9 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::mistral5 {
@@ -23,8 +27,10 @@ struct Model {
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
     Matrix head{};
-    bool coded = false; // some matrix is (Matrix::coded)
-    // Values of the largest coded matrix but the head, which a wide call decodes whole.
+    // Flash's geometry (weights.h), Nano's otherwise.
+    bool flash = false;
+    bool coded = false; // some matrix is encoded (Matrix::encoded)
+    // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
 
     struct Vision {
@@ -36,6 +42,10 @@ struct Model {
         Matrix patch{}, merge{}, input{}, output{};
         Weight pre{}, norm{};
         Block blocks[30]{};
+        // --vision-residency overlay: the blocks' matrices stay in pinned host memory and pass
+        // through two device slots as the tower runs; their norms and the other matrices stay on
+        // the device.
+        bool streamed = false;
     };
 
     std::optional<Vision> vision;
@@ -54,6 +64,22 @@ struct Model {
     std::vector<ExpertBanks> banks;
     int recurrent = 0, attention = 0, routed = 0;
 
+    // Expert parallelism with the routed experts on the devices: rank r holds owners[bank][r] of
+    // every MoE layer (ascending IDs), pieces[r][bank] their rows expert after expert; rank 0's
+    // are also the layers' own w1 and w2. Rank r's experts take the routes [ends[r], ends[r + 1])
+    // of the placement order: each rank's experts in turn.
+    struct Piece {
+        Weight w1{}, w2{};
+    };
+
+    ExpertOwners owners;
+    std::vector<std::uint64_t> ends;
+    std::vector<std::vector<Piece>> pieces;
+
+    int hidden() const { return flash ? Flash::hidden : Nano::hidden; }
+
+    std::string_view pattern() const { return flash ? Flash::pattern : Nano::pattern; }
+
     const auto& resources() const { return frontend; }
 
     const auto& info() const { return identity; }
@@ -65,8 +91,12 @@ struct Model {
 
 bool is_mistral5(const artifact::Reader& reader);
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
-                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
-                            bool mtp, bool draft_head, bool vision, bool host_embedding,
-                            DeviceContext& device, const StartupObserver* observer);
+                            ExpertResidency placement,
+                            const artifact::MaterializeOptions& materialize, bool mtp,
+                            bool draft_head, bool vision, bool stream_vision, bool host_embedding,
+                            DeviceContext& device,
+                            const StartupObserver* observer,
+                            std::span<const double> expert_split = {},
+                            const ExpertRouteCounts& expert_counts = {});
 
 } // namespace ninfer::models::mistral5

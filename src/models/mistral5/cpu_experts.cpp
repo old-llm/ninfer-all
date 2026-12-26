@@ -57,7 +57,7 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
                     lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
                 }
             }
-            const float sum = call.activate ? relu2(lane[0]) : lane[0];
+            const float sum = call.activate ? expert_relu2(lane[0]) : lane[0];
             const auto bits = std::bit_cast<std::uint32_t>(sum);
             call.out[c][r] =
                 std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);
@@ -65,22 +65,28 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
     }
 }
 
-CpuExperts::CpuExperts(ops::GgufCpuBackend backend)
-    : backend_(ops::gguf_cpu_backend_selected(backend)) {}
+CpuExperts::CpuExperts(int latent, int width, int routes, ops::GgufCpuBackend backend)
+    : latent_(latent), width_(width), routes_(routes),
+      backend_(ops::gguf_cpu_backend_selected(backend)) {}
 
-std::size_t CpuExperts::input_bytes(int tokens) { return std::size_t(tokens) * latent * 2; }
+std::size_t CpuExperts::input_bytes(int latent, int tokens) {
+    return std::size_t(tokens) * latent * 2;
+}
 
-std::size_t CpuExperts::product_bytes(int tokens) { return selected * input_bytes(tokens); }
+std::size_t CpuExperts::product_bytes(int latent, int tokens, int routes) {
+    return std::size_t(routes) * input_bytes(latent, tokens);
+}
 
 ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     using Clock        = std::chrono::steady_clock;
     const auto started = Clock::now();
     const int pairs    = int(work.ids.size());
-    if (pairs == 0 || pairs % selected != 0) {
+    if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
+    const int latent = latent_, width = width_;
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);
-    inputs_.resize(std::size_t(pairs / selected) * latent);
+    inputs_.resize(std::size_t(pairs / routes_) * latent);
     for (std::size_t i = 0; i < inputs_.size(); ++i) {
         inputs_[i] = std::bit_cast<float>(std::uint32_t(values[i]) << 16);
     }
@@ -110,11 +116,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     const auto phase            = [&](bool up) {
         const int k = up ? latent : width, n = up ? width : latent;
-        std::vector<RowPart> parts;
-        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
-        const auto tasks = row_tasks(parts, threads, kRowQuantum);
-        run(work.pool, tasks.size(), [&](std::size_t index) {
-            const RowTask& task = tasks[index];
+        const auto product = [&](const RowTask& task) {
             const Group& g      = groups_[task.part];
             CpuRowsCall call;
             call.weights  = up ? g.up : g.down;
@@ -124,7 +126,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             call.columns  = g.size;
             call.activate = up;
             for (int c = 0; c < g.size; ++c) {
-                call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / selected) * latent
+                call.x[c]   = up ? inputs_.data() + std::size_t(g.pairs[c] / routes_) * latent
                                             : middle_.data() + (g.at + c) * width;
                 call.out[c] = (up ? middle_.data() : rows_.data()) + (g.at + c) * n;
             }
@@ -137,12 +139,37 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
                     to[r] = std::uint16_t(std::bit_cast<std::uint32_t>(call.out[c][r]) >> 16);
                 }
             }
-        });
+        };
+        // At decode each selected expert costs the same. Divide all their rows together so
+        // a worker can finish one expert and start the next in the same task.
+        // On AVX-512, Flash's larger expert sets run faster with several tasks per worker.
+        const bool large_flash = backend_ == ops::GgufCpuBackend::Avx512Vnni &&
+                                 latent_ == 1536 && columns >= (threads == 12 ? 6 : 7);
+        if (!large_flash && pairs == routes_ && columns == groups_.size() &&
+            (threads == 12 || threads == 16)) {
+            const std::size_t units = columns * (n / kRowQuantum);
+            const auto tasks = std::min<std::size_t>(threads, units);
+            run(work.pool, tasks, [&](std::size_t i) {
+                auto at = (i * units / tasks) * kRowQuantum;
+                const auto end = ((i + 1) * units / tasks) * kRowQuantum;
+                while (at < end) {
+                    const auto group = at / n;
+                    const auto stop  = std::min(end, (group + 1) * n);
+                    product({std::uint32_t(group), int(at % n), int(stop - group * n)});
+                    at = stop;
+                }
+            });
+            return;
+        }
+        std::vector<RowPart> parts;
+        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
+        const auto tasks = row_tasks(parts, threads, kRowQuantum);
+        run(work.pool, tasks.size(), [&](std::size_t i) { product(tasks[i]); });
     };
     phase(true);
     phase(false);
     const auto done = work.pool ? work.pool->finished() : Clock::now();
-    return {product_bytes(pairs / selected),
+    return {product_bytes(latent, pairs / routes_, routes_),
             std::chrono::duration<double, std::micro>(done - started).count()};
 }
 

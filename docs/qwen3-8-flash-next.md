@@ -18,7 +18,7 @@ without requantization:
 - [Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF);
 - [unsloth/Qwen3.8-Flash-Next-GGUF](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF): UD-IQ2_XS
   (47.0 GB) and UD-IQ3_XXS (54.8 GB) were converted and run. Of its other sizes, UD-IQ1_M was not
-  converted, and UD-Q4_K_XL and the larger ones store Q5_1 tensors, which have no kernel.
+  converted; UD-Q4_K_XL and the larger ones, some with Q5_1 tensors, were not run.
 
 Each GSQ-RCO release is two GGUF shards: the model, and the 28.8 GB n-gram table of the model's
 per-layer embedding (PLE), byte for byte the same in every release, the Coder build's included. The
@@ -63,6 +63,51 @@ keep the synchronous loop. The values are those of the synchronous loop. On an R
 with the Q2_0 release's experts in host memory a 3,740-token prompt prefills at 2.38-2.39k instead
 of 2.28-2.29k tokens/s with the synchronous loop, and 16-token windows score at 283 instead of
 267 tokens/s, with the same perplexity.
+
+## Gyro GGUFs
+
+Agention's Gyro releases store the routed experts in trellis blocks
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)) of matrices rotated on their input side: `W H D`, with `D` a
+diagonal of ±1 and `H` the normalized Walsh-Hadamard transform of each 128 consecutive values. The
+GGUF names the rotated tensors and the signs in `prism.hadamard.*`. `qwen3_8_flash_next_gguf` copies
+the blocks, stores the signs as `moe/input_signs` and `moe/middle_signs` in every layer, and sets
+`expert_rotation` in the text config. The routed experts then read `H D m` for `gate` and `up` and
+`H D middle` for `down`, each rounded to BF16, on the GPU, on the CPU share and in every tensor-parallel
+part; the shared expert, router and MTP block read their inputs as in the other releases. The recipe
+refuses a file whose rotated tensors are not exactly the text layers' expert banks.
+
+The files without the n-gram table (`noPLE`) need `--ngram-table` as the other table-less models do.
+The release's MTP GGUF converts with `--source mtp=`; its copies of the token table and head are
+not stored. Trellis blocks have products in routed experts alone, and only this family reads
+rotated ones: the recipes of the other families and the MTP block refuse them.
+
+Gyro Coder (256 experts, 51,621,689,856 bytes with its n-gram table) on an RTX 4090 (450 W, driver
+620.73, CUDA 13.4), December 23, 2026: one greedy request through `ninfer`, `--max-context 66000`, 256
+tokens after a prompt of Wikipedia text, two runs a cell, the slower shown. The first token is the
+prompt over its rate.
+
+| Experts | Drafts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| device | none | 4,063 | 0.70 s | 5,840 tok/s | 126.4 tok/s |
+| device | none | 63,875 | 11.3 s | 5,660 tok/s | 122.9 tok/s |
+| host | MTP 3 | 4,063 | 0.83 s | 4,880 tok/s | 167.5 tok/s |
+| host | MTP 3 | 63,875 | 9.2 s | 6,970 tok/s | 162.0 tok/s |
+
+An RTX 3090 (420 W, driver 610.57, the same build, one run a cell) reads the 4,063 tokens at 3,540
+tok/s and the 63,875 at 3,390 with device experts and decodes at 93.2 and 91.5 tok/s; with host
+experts and MTP 3 the shorter prompt takes 2,470 tok/s and decode reaches 132.8.
+
+With the experts on the 24 GB card no memory is left for the MTP block at this context, so that
+placement decodes without drafts. Mean NLL is the same to the last digit with device, host and disk
+experts: 1.710 over thirteen 2,048-token windows against 1.700 of the CPU build of Agention's
+llama.cpp fork on the same tokens, a single window from 0.014 below to 0.044 above. The fork moves
+as much on its own: with its codebook rounded to the int8 values that these kernels and Agention's
+CUDA kernels multiply by, one window rises by 0.045 and the first five from 1.586 to 1.595 (1.602
+here; [formats](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html)). Two
+tensor-parallel ranks on one card, with a context of 256 tokens, write the answer of one rank. The
+RTX 3090 writes the RTX 4090's 96-token answer, and its device and host experts agree to the last
+digit; over 2,076 tokens its mean NLL is 1.2902 against the RTX 4090's 1.2889. The other
+architectures compile the same kernels and have not run the model.
 
 ## Convert
 
@@ -301,7 +346,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--iq1m-experts matrix\|vector` | GGUF IQ1_M experts of calls past eight tokens: ggml's integer matrix kernel once a call routes more than 16 rows to each expert on average for gate and up products and 6 for down products, the vector kernel below (default), or always the vector kernel in groups of eight columns; the two round the sums differently ([IQ1_M experts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#iq1_m-experts-in-prompt-chunks)) |
 | `--expert-cpu-threads N` | host experts with a CPU share: `1..256` CPU threads, the calling one included; default is one per physical core the process may use (its affinity mask, under a container CPU quota its share of them), and one usable CPU in eight stays with the threads that drive the GPU and serve requests ([the CPU share on one RTX 4090](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#the-cpu-share-on-one-rtx-4090)). On Windows the process affinity mask in the calling group limits even an explicit count to one thread per allowed physical core. |
 | `--expert-cache-adaptive` | replace cold cached native experts between calls; off by default because it changes the CPU/GPU arithmetic partition |
-| `--expert-profile PATH` | fill the expert cache at startup from counts recorded for the same artifact (`--expert-profile-out`); The default uses embedded v4 counts, then the built-in profile that matches the family and bank widths. Without the MTP block (no drafts, DFlash2, perplexity) the text layers' counts of a profile recorded with it |
+| `--expert-profile PATH` | fill the expert cache at startup from counts recorded for the same artifact, with or without a `--loop-adapter` overlay (`--expert-profile-out`); The default uses embedded v4 counts, then the built-in profile that matches the family and bank widths. Without the MTP block (no drafts, DFlash2, perplexity) the text layers' counts of a profile recorded with it |
 | `--expert-profile-out PATH` | record every layer's expert routes after requests, for a later `--expert-profile` |
 | `--expert-mirror DIR` | disk experts: copies of the artifact's files on a second drive; reads alternate between the drives by 1 MiB stripe of the file offset ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules; `auto` (default) when they are loaded and a self-test read passes, `on` fails startup otherwise ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |

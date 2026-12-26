@@ -81,11 +81,14 @@ struct Options {
     bool mlp_a8_decode  = false;
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;
+    bool int4_w4a8 = false;
     bool nvfp4_w4a16    = false;
     bool fp8_fuse_rmsnorm = false;
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8        = false;
     bool prefill_cublas = false;
+    bool fast_prefill   = false;
+    bool gguf_shared_scales = false;
     bool prefill_cublas_projections = true;
 
     bool raw_output      = false;

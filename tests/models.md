@@ -141,6 +141,12 @@ outputs on a Qwen4-35B-A3B GGUF conversion with GPU experts on device 0.
 It compares two overlapping requests across the sliding window with plain greedy decoding.
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
 `NINFER_FLASH_NEXT_GDN_FP16=1` runs any of these checks with `--gdn-state-fp16`.
+
+`NINFER_FLASH_NEXT_VIDEO=/path/to/clip.mp4` runs a tensor-parallel video request with the
+streamed Vision tower and prefix reuse off. It cancels during prefill and injects a numerical
+fault after prefill. The next request after each must reproduce the original token IDs and
+log probabilities, and the first one the serial encoder's ([parallel items](#parallel-video-items)).
+
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
 encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
@@ -214,6 +220,14 @@ copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
 this prompt's seven MTP cells and device order `0,1`; use that order for this test.
 
+### Parallel video items
+
+Run `ninfer_tests ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_ARTIFACT`,
+`NINFER_FLASH_NEXT_DEVICES=0,1` and `NINFER_FLASH_NEXT_VIDEO` set to an MP4 path. Use a clip with at least two full 1,024-token windows
+of equal geometry and set the matching table path or `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1`.
+The test enables adaptive video and compares tokens and log probabilities with the serial encoder,
+which runs when embeddings are reused. It checks recovery after cancellation and a numerical failure.
+
 ## Checkpoint slices and conversion
 
 `tools/reference/fetch_slice.py` range-fetches the first blocks, embedding, final mixer, head and
@@ -275,7 +289,7 @@ the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` name
 reply in speculative rounds (`NINFER_STOP_DRAFTS` tokens; `NINFER_STOP_DRAFT_MODEL` names the
 DSpine drafter), `NINFER_STOP_EXPERTS=host` or `disk` places the
 routed experts, `NINFER_STOP_CONTEXT_CACHE=hybrid` selects the hybrid prefix cache,
-`NINFER_STOP_KV=int8` an int8 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
+`NINFER_STOP_KV=int8` or `sk4v4` an int8 or sk4v4 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
 tensor parallelism with `NINFER_STOP_TENSOR_PARALLEL=1`),
 `NINFER_STOP_THINKING=1` leaves thinking as the template has it and `on` turns it on, `NINFER_STOP_CONTINUE=1` continues
 the stopped reply as the final assistant message in place of a new user turn,
@@ -340,6 +354,35 @@ NINFER_FIRST_TOKEN_ARTIFACT=$PWD/out/inkling2.ninfer \
   ctest --test-dir build -R ninfer_engine_first_token_real_test --output-on-failure
 ```
 
+## Shared KV page pool
+
+`ninfer_engine_kv_page_pool_real_test` checks `--kv-page-budget` on a real model of a family with an
+Engine core of its own: startup refuses a budget of one page and names the MiB of one whole
+sequence; four greedy requests submitted together give the same tokens with separate caches and
+with a pool of four whole sequences; with a pool of one whole sequence, each request alone gives the
+tokens it gives alone with separate caches, also the first again after the others took its pages
+back; and eight requests at once all finish (the test prints how many tokens agree with the
+requests alone, with no criterion: the batches differ). `NINFER_KV_POOL_ARTIFACT` names the
+artifact, and the test is skipped without it; `NINFER_KV_POOL_CONTEXT` sets `--max-context` (8192),
+`NINFER_KV_POOL_TOKENS` each reply's limit (96), `NINFER_KV_POOL_KV` a `--kv-dtype` name,
+`NINFER_KV_POOL_EXPERTS` `host` or `disk`, and `NINFER_KV_POOL_NGRAM_TABLE` a table or `off`:
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer ctest --test-dir build \
+  -R ninfer_engine_kv_page_pool_real_test --output-on-failure
+```
+
+For Mistral 5 Nano with the experts on two GPUs, set
+`NINFER_KV_POOL_TENSOR_SPLIT` to the relative weights of the visible devices starting at
+device zero. Leave `NINFER_KV_POOL_EXPERTS` unset. A 16384-token context lets the warmup
+prompt start at a nonzero offset and extend beyond one 8192-token chunk of KV rows.
+
+```bash
+NINFER_KV_POOL_ARTIFACT=$PWD/out/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  NINFER_KV_POOL_CONTEXT=16384 NINFER_KV_POOL_TENSOR_SPLIT=37,63 \
+  ctest --test-dir build -R '^ninfer_engine_kv_page_pool_real_test$' --output-on-failure
+```
+
 ## Excluded words
 
 `ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
@@ -356,7 +399,7 @@ criterion. `NINFER_BAD_WORDS_ARTIFACT` names the artifact, and the test is skipp
 `NINFER_BAD_WORDS_SPECULATIVE` (with `NINFER_BAD_WORDS_DRAFTS`, 2), `NINFER_BAD_WORDS_DRAFT_MODEL`,
 `NINFER_BAD_WORDS_NGRAM_TABLE`, `NINFER_BAD_WORDS_EXPERTS`, `NINFER_BAD_WORDS_DEVICES` and
 `NINFER_BAD_WORDS_THINKING=on` work as the stop-string test's variables do
-(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8` or `rk8v4` selects the KV
+(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8`, `rk8v4`, `sk4v4`, `sk4v2` or `sk2v2` selects the KV
 format and `NINFER_BAD_WORDS_TOKENS` each reply's limit (256):
 
 ```bash

@@ -135,14 +135,28 @@ void test_compiled_table_names_catalog_schedules() {
     using ninfer::ops::DeviceTier;
     for (const auto tier :
          {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere}) {
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q4_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q4_0 single-warp schedule is available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q5_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q5_0 single-warp schedule is available below sm_90");
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector_fused/q8_0", tier) ==
+                   std::vector<std::string>{"w1", "aligned_w1"},
+               "Q8_0 fused single-warp schedules are available below sm_90");
     }
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
-                        [](const auto& entry) { return entry.key == "gguf_vector/q8_0"; }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector route");
+                        [](const auto& entry) {
+                            return entry.key == "gguf_vector/q4_0" ||
+                                   entry.key == "gguf_vector/q5_0" ||
+                                   entry.key == "gguf_vector/q8_0" ||
+                                   entry.key == "gguf_vector_fused/q8_0";
+                        }),
+           "Blackwell keeps the compiled four-warp Q4_0, Q5_0 and Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {
@@ -171,8 +185,10 @@ void test_compiled_table_names_catalog_schedules() {
         const auto& sparse =
             ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
         expect(dense == std::vector<std::string>{"four", "eight"} &&
-                   sparse == std::vector<std::string>{"one"},
-               "dense Q5_K tiles and sparse MoE columns have separate schedules");
+                   sparse == std::vector<std::string>{"one"} &&
+                   ninfer::calibration::calibration_candidates("gguf_vector/q5_k", tier) ==
+                       std::vector<std::string>{"scalar", "cooperative"},
+               "dense Q5_K tiles, cooperative Q5_K loads and sparse MoE columns have separate schedules");
         const std::string& digest = ninfer::calibration::calibration_route_catalog_digest(tier);
         expect(digest.size() == 16 &&
                    digest.find_first_not_of("0123456789abcdef") == std::string::npos,
@@ -184,6 +200,15 @@ void test_compiled_table_names_catalog_schedules() {
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 120) ==
                calibration_route_catalog_digest(DeviceTier::Blackwell, 120),
            "a 12.0 card has one route catalog whichever tier runs it");
+    for (const DeviceTier tier : {DeviceTier::Ampere, DeviceTier::Blackwell}) {
+        const auto& ternary = ninfer::calibration::calibration_candidates("gguf_vector/ptq1_0", tier);
+        const auto& wide    = ninfer::calibration::calibration_candidates(
+            "nvfp4_general_prefill/8704x6656", tier);
+        expect(ternary == std::vector<std::string>{"staged"} &&
+                   wide == std::vector<std::string>{"packed"},
+               "every card with sm_80 tensor cores or newer measures the staged PTQ1_0 and the "
+               "packed NVFP4 schedules");
+    }
     expect(calibration_route_catalog_digest(DeviceTier::Ampere, 89) !=
                calibration_route_catalog_digest(DeviceTier::Ampere, 90),
            "only pre-sm_90 profiles include the Q8_0 vector schedules");

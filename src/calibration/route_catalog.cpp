@@ -3,6 +3,8 @@
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/gguf/projection_shapes.h"
+#include "ops/linear/nvfp4/nvfp4_general_routes.h"
+#include "ops/linear/q4/fractional.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
@@ -18,9 +20,11 @@ namespace ninfer::calibration {
 namespace {
 
 // Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
-constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
+constexpr std::array<std::string_view, 29> kMoeColumnsFormats = {
+    "q1_0",    "q4_1",   "q5_1",
     "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
-    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
+    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4",
+    "tq2_t",  "tqk6",  "tqk7", "tqp5",   "tqp6",   "tqp7"};
 
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
@@ -37,8 +41,15 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     for (const auto& shape : ops::gguf::kQ8Projections) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
     }
-    if (tier != ops::DeviceTier::Blackwell) { add("gguf_vector/q8_0", {"w1", "aligned_w1"}); }
+    if (tier != ops::DeviceTier::Blackwell) {
+        add("gguf_vector/q4_0", {"w1"});
+        add("gguf_vector/q5_0", {"w1"});
+        add("gguf_vector/q8_0", {"w1", "aligned_w1"});
+        add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
+    }
+    if (!pre_turing && !turing_shapes) { add("gguf_vector/ptq1_0", {"staged"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
@@ -56,7 +67,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
         // the routed-expert matrix kernel only.
         for (const char* format :
-             {"q4_k", "q5_k", "q4_0", "q5_0", "q8_0", "iq4_nl", "q2_0", "iq4_xs", "nvfp4"}) {
+             {"q4_k", "q5_k", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "q2_0", "iq4_xs",
+              "nvfp4"}) {
             add(std::string("gguf_matrix/") + format, {"async"});
             add(std::string("gguf_moe_matrix/") + format, {"async"});
         }
@@ -66,6 +78,12 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // against tensor cores per call width in pairs.
         add("moe_dense_rows/bf16", {"simt", "mma"});
         add("moe_dense_rows/mxfp8", {"simt", "mma"});
+        for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+            add(std::string(shape.mid), {"c24", "c32", "c40", "c48", "c56", "c64"});
+            if (ops::detail::nvfp4_general_measures_prefill(shape)) {
+                add(std::string(shape.prefill), {"packed"});
+            }
+        }
         // Hyper-connection reads of up to eight tokens on an sm_90+ card, per matrix format and
         // hidden width: the three narrow launches against the thread-block cluster pair.
         for (const char* format : {"q8_0", "bf16"}) {
@@ -73,6 +91,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
                 add(std::string("hyper_connection/") + format + "/" + hidden, {"narrow"});
             }
         }
+    }
+
+    // The packed INT4 products (ops/linear/q4/fractional.h): rows a warp on every card, code loads
+    // read ahead where the tensor cores take BF16.
+    add(std::string(ops::detail::kFractionalQ4VectorRoute), {"r2", "r4", "r8"});
+    if (!pre_turing && !turing_shapes) {
+        add(std::string(ops::detail::kFractionalQ4MatrixRoute), {"prefetch4"});
     }
 
     if (!pre_turing) {
@@ -240,7 +265,7 @@ const std::vector<std::string>& calibration_candidates(std::string_view key, ops
 
 namespace {
 
-std::string catalog_digest(ops::DeviceTier tier, std::string_view skip = {}) {
+std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     const auto feed    = [&](std::string_view text, char terminator) {
         for (const char c : text) {
@@ -251,7 +276,11 @@ std::string catalog_digest(ops::DeviceTier tier, std::string_view skip = {}) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (entry.key == skip) { continue; }
+        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
+                         entry.key == "gguf_vector/q8_0" ||
+                         entry.key == "gguf_vector_fused/q8_0")) {
+            continue;
+        }
         feed(entry.key, '\n');
         for (const std::string& candidate : entry.candidates) { feed(candidate, '\0'); }
     }
@@ -266,7 +295,7 @@ const std::string& calibration_route_catalog_digest(ops::DeviceTier tier, int co
     // A Blackwell card running Ampere code skips the Q8_0 probe too. Hash only
     // what it measures, so switching builds does not invalidate its profile.
     if (tier == ops::DeviceTier::Ampere && compute_capability >= 90) {
-        static const auto compatible = catalog_digest(ops::DeviceTier::Ampere, "gguf_vector/q8_0");
+        static const auto compatible = catalog_digest(ops::DeviceTier::Ampere, 90);
         return compatible;
     }
     static const std::array<std::string, 5> digests = {

@@ -1591,15 +1591,16 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
     }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int width,
                                       float limit, const float* __restrict__ scale, int per_token,
                                       __nv_bfloat16* __restrict__ out, std::int64_t out_stride) {
     const std::int64_t r = blockIdx.y;
     const int i          = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0f;
-    const float g  = bf16r(x[r * x_stride + i] * sc);
-    const float u  = bf16r(x[r * x_stride + width + i] * sc);
+    const float g  = bf16r(gate[r * x_stride + i] * sc);
+    const float u  = bf16r(up[r * x_stride + i] * sc);
     out[r * out_stride + i] =
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
@@ -1607,17 +1608,17 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
 // clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
 // quantize_moe_glu_activation.
 struct ClampedSwigluMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
-        const float* row = x + std::int64_t(p) * 2 * width;
-        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + p * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + p * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = bf16r(a * sc);
             const float u = bf16r(b * sc);
@@ -1650,26 +1651,6 @@ __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long l
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n || *flag == 0) { return; }
     sums[i] += products[i];
-}
-
-// ---- Engram -------------------------------------------------------------------------------------
-
-__constant__ signed char kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
-                                       1,    13,   25,  38,  53,  69,  89,  113};
-
-// Thread per value: block b of 32 values is 18 bytes (F16 d, then 16 bytes of nibbles: value j
-// the low nibble of byte j, value j + 16 its high nibble).
-__global__ void engram_rows_kernel(const std::uint8_t* __restrict__ rows, std::int64_t values,
-                                   __nv_bfloat16* __restrict__ out) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= values) { return; }
-    const std::int64_t block = i / 32;
-    const int j              = int(i % 32);
-    const std::uint8_t* b    = rows + block * 18;
-    const float d            = __half2float(__ushort_as_half(std::uint16_t(b[0] | (b[1] << 8))));
-    const std::uint8_t q     = b[2 + (j % 16)];
-    const int code           = j < 16 ? (q & 15) : (q >> 4);
-    out[i]                   = __float2bfloat16(d * float(kIq4nl[code]));
 }
 
 // Block (t, s).
@@ -1718,16 +1699,16 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
 }
 
 __global__ void __launch_bounds__(256)
-    clamped_swiglu_vector_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+    clamped_swiglu_vector_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                 std::int64_t x_stride, int width,
                                  float limit, const float* __restrict__ scale, int per_token,
                                  std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= width) { return; }
     const int row  = blockIdx.y;
     const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
-    const float* p = x + std::int64_t(row) * x_stride;
-    const float g  = bf16r(p[i] * sc);
-    const float u  = bf16r(p[width + i] * sc);
+    const float g  = bf16r(gate[std::int64_t(row) * x_stride + i] * sc);
+    const float u  = bf16r(up[std::int64_t(row) * x_stride + i] * sc);
     const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
     ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
 }
@@ -1752,6 +1733,26 @@ __global__ void ring_copy_kernel(const std::uint8_t* __restrict__ src, int src_r
     const int p = begin + blockIdx.x;
     reinterpret_cast<uint4*>(dst + std::int64_t(p % dst_ring) * kWindowRowBytes)[threadIdx.x] =
         reinterpret_cast<const uint4*>(src + std::int64_t(p % src_ring) * kWindowRowBytes)[threadIdx.x];
+}
+
+constexpr int kRingPairs = 96;
+
+struct RingPairs {
+    RingPair at[kRingPairs];
+};
+
+// Block per pair and row, one 16-byte word of the packed row per thread.
+__global__ void ring_mirror_kernel(RingPairs pairs, int ring, std::int64_t stride,
+                                   const std::int32_t* __restrict__ sequences,
+                                   const std::int32_t* __restrict__ positions,
+                                   const std::int32_t* __restrict__ flags) {
+    const int r = blockIdx.y;
+    if (flags != nullptr && flags[r] == 0) { return; }
+    const std::int64_t at = std::int64_t(sequences[r]) * stride +
+                            std::int64_t(positions[r] % ring) * kWindowRowBytes;
+    const RingPair pair   = pairs.at[blockIdx.x];
+    reinterpret_cast<uint4*>(pair.to + at)[threadIdx.x] =
+        reinterpret_cast<const uint4*>(pair.from + at)[threadIdx.x];
 }
 
 __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int64_t n) {
@@ -2213,27 +2214,32 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     if (rows <= 0 || width <= 0) { return; }
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
 }
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
     }
     if (pairs <= 0) { return; }
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
-        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
+        ClampedSwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                            std::int64_t(split ? 1 : 2) * width, limit, scale,
+                            std::max(per_token, 1)},
+        out, stream);
 }
 
 void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
-                           const float* scale, int per_token, void* out_q8, cudaStream_t stream) {
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream,
+                           bool split) {
     if (width % 32 != 0) {
         throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
     }
@@ -2242,7 +2248,7 @@ void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int 
     auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
                                         ops::gguf::vector_activation_scales_offset(width, rows));
     clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
-        x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
     check_launch("clamped_swiglu_vector");
 }
 
@@ -2258,13 +2264,6 @@ void moe_combine(const MoeCombineArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     moe_combine_kernel<<<dim3(blocks_for(args.hidden, 256), args.tokens), 256, 0, stream>>>(args);
     check_launch("moe_combine");
-}
-
-void engram_rows(const std::uint8_t* rows, int count, __nv_bfloat16* out, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    const std::int64_t values = std::int64_t(count) * 256;
-    engram_rows_kernel<<<blocks_for(values, 256), 256, 0, stream>>>(rows, values, out);
-    check_launch("engram_rows");
 }
 
 void engram_gate(float* h, const float* kv, const float* w, int tokens, int streams, int hidden,
@@ -2307,6 +2306,21 @@ void ring_copy(const std::uint8_t* src, int src_ring, std::uint8_t* dst, int dst
     static_assert(kWindowRowBytes % 16 == 0, "whole 16-byte words per window row");
     ring_copy_kernel<<<end - begin, kWindowRowBytes / 16, 0, stream>>>(src, src_ring, dst, dst_ring, begin);
     check_launch("ring_copy");
+}
+
+void ring_mirror(std::span<const RingPair> pairs, int ring, std::int64_t stride,
+                 const std::int32_t* sequences, const std::int32_t* positions,
+                 const std::int32_t* flags, int rows, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    while (!pairs.empty()) {
+        const auto count = std::min<std::size_t>(pairs.size(), kRingPairs);
+        RingPairs part{};
+        std::copy_n(pairs.begin(), count, part.at);
+        ring_mirror_kernel<<<dim3(static_cast<unsigned>(count), rows), kWindowRowBytes / 16, 0,
+                             stream>>>(part, ring, stride, sequences, positions, flags);
+        check_launch("ring_mirror");
+        pairs = pairs.subspan(count);
+    }
 }
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {

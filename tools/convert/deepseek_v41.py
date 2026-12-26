@@ -39,7 +39,8 @@ norm, the Markov bias tables (BF16) and the confidence head, imported as stored 
 The drafter of beamster's Sushi STQ pack (`--source dspark=PACK_DIR`, a directory with the pack's
 config.json, its index and its six `model-mtp*` files) forms the same component from the release's
 `mtp.0..2` tensors in STQ: each matrix its trellis words and sign vectors as stored
-(STQ_CODEBOOKS), its vectors as the release's.
+(STQ_CODEBOOKS), its vectors as the release's. The routed experts' tiles may come in either of
+sushi's orders, `trellis` or the pair-major `trellis_pm` of its 1214 packs; both give one artifact.
 
 The release's vision tower forms the `vision` component beside `text` (`--components
 text,engram,vision`): the ViT and the aligner from llama.cpp's `clip` file
@@ -71,7 +72,6 @@ tools/convert/templates/deepseek_v41 unless HF_DIR or `--resource` provides them
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import struct
@@ -81,9 +81,10 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import block_source, dequantize_q8_0, quantize_q8_0
+from .gguf_blocks import (assign_matrix, block_source, dequantize_q8_0, expert_gate_up, fp32_source,
+                          matrix_source, quantize_q8_0, refuse_rotated, stacked, table_digest,
+                          table_source, with_stored_experts)
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -117,7 +118,6 @@ STQ_PACK_KEYS = ("vocab_size", "hidden_size", "moe_intermediate_size", "num_hidd
                  "num_attention_heads", "head_dim", "q_lora_rank", "o_lora_rank", "o_groups",
                  "num_nextn_predict_layers", "swiglu_limit", "rms_norm_eps", "sliding_window",
                  "hc_mult", "hc_eps", "hc_sinkhorn_iters", "routed_scaling_factor")
-TABLE_FORMAT = "gguf_iq4_nl"
 # The Engram rows: llama.cpp's one tensor of every Engram block's rows, block after block, or the
 # earlier layout's tensor per Engram block.
 TABLE_TENSOR = "per_layer_token_embd.weight"
@@ -171,7 +171,8 @@ class GGUFShards:
             if path == paths[-1] and self.upstream and not path.exists():
                 continue
             self.files.append(GGUFFile(path))
-        if int(self.kv.get("split.count", 1)) != len(paths):
+        # A merged file may keep the count of the shards it was joined from.
+        if match is not None and int(self.kv.get("split.count", 1)) != len(paths):
             raise ValueError(f"{first}: split.count is {self.kv.get('split.count')}, "
                              f"{len(paths)} files named")
         self.path = first
@@ -277,19 +278,6 @@ def text_config(source: dict) -> dict:
         if key in source:
             out[key] = source[key]
     return out
-
-
-def with_gguf_expert_count(config: dict, gguf: GGUFShards) -> dict:
-    """The text config with the GGUF's routed experts per block: an expert-pruned build (the Coder
-    keeps 192 of the release's 384) is the release's model with fewer experts."""
-
-    count = gguf.kv.get("deepseek41.expert_count")
-    if type(count) is not int or count == config["n_routed_experts"]:
-        return config
-    if not config["num_experts_per_tok"] <= count < config["n_routed_experts"]:
-        raise ValueError(f"{gguf.path}: {count} routed experts per block cannot be a pruning of "
-                         f"the release's {config['n_routed_experts']}")
-    return {**config, "n_routed_experts": count}
 
 
 def validate(gguf: GGUFShards, config: dict) -> None:
@@ -681,23 +669,14 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
 
 
 def _direct(gguf: GGUFShards, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
-    """F32 as stored, BF16 and F16 widened exactly."""
+    """FP32 values: floating-point words widened, ggml blocks decoded."""
 
-    info = gguf.info(tensor)
-    if info.type_name not in ("F32", "BF16", "F16"):
-        raise ValueError(f"{tensor}: expected a float vector or matrix, found {info.type_name}")
-    values = gguf.file(tensor).read_direct(tensor).astype(np.float32).reshape(shape)
-    return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
+    return fp32_source(gguf.file(tensor), tensor, shape)
 
 
 def _matrix(gguf: GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
-    info = gguf.info(tensor)
-    if info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{tensor}: expected ggml block rows, found {info.type_name}")
-    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
-    if stored != shape:
-        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    return block_source(gguf.file(tensor), tensor, shape, rows())
+    refuse_rotated(gguf.kv, tensor)
+    return matrix_source(gguf.file(tensor), tensor, shape)
 
 
 # The release's matrices an edit (`--source edit`) may replace, with the GGUF's names.
@@ -762,37 +741,6 @@ def edit_source(edit: SafetensorsSource, stem: str, shape: tuple[int, int]) -> L
     return LogicalSource(shape, f"{edit.path}:{stem}[FP8 as Q8_0]", values, encoded)
 
 
-def _stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
-    """The rows of `parts` one after the other."""
-
-    k = parts[0].shape[1]
-    if any(len(p.shape) != 2 or p.shape[1] != k for p in parts):
-        raise ValueError(f"{label}: stacked parts must be matrices of one width")
-    starts = np.cumsum([0] + [p.shape[0] for p in parts]).tolist()
-
-    def pieces(begin: int, end: int):
-        for part, low, high in zip(parts, starts, starts[1:]):
-            a, b = max(begin, low), min(end, high)
-            if a < b:
-                yield part, a - low, b - low
-
-    def values(begin: int, end: int) -> torch.Tensor:
-        first, last = begin // k, -(-end // k)
-        flat = torch.cat([p.values(a * k, b * k) for p, a, b in pieces(first, last)])
-        return flat[begin - first * k:end - first * k]
-
-    def encoded(begin: int, end: int) -> EncodedRows:
-        blocks = [p.read_encoded(a, b) for p, a, b in pieces(begin, end)]
-        if len({b.format for b in blocks}) != 1:
-            raise ValueError(f"{label}: stacked parts are stored in different formats")
-        if len(blocks) == 1:
-            return blocks[0]
-        return EncodedRows(blocks[0].format, torch.cat([b.codes for b in blocks]),
-                           torch.cat([b.scales for b in blocks]))
-
-    return LogicalSource((starts[-1], k), label, values, encoded)
-
-
 def _exact_bf16(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
     """`tensor` as FP32 values that BF16 holds exactly; a wider value is an error (llama.cpp writes
     the release's BF16 patch embedding, norms, biases and span rows as F32)."""
@@ -822,22 +770,19 @@ def image_router_bias(source, layers: int, experts: int) -> LogicalSource:
         rows.append(source.read_flat(name))
     return array_source(torch.stack(rows).contiguous(), "bias_vl")
 
-def expert_gate_up(gguf: GGUFShards, layer: int, experts: int, width: int,
-                   hidden: int) -> LogicalSource:
-    """`ffn_gate_exps` and `ffn_up_exps` of a block as one bank, each expert's gate rows followed by
-    its up rows."""
+def expert_banks(gguf: GGUFShards, layer: int, experts: int, width: int,
+                 hidden: int) -> list[tuple[str, int, LogicalSource]]:
+    """A block's `ffn_gate_exps` and `ffn_up_exps`: the bank `gate_up` of every expert's gate and up
+    rows (the name, an expert's rows, the source), or `gate` and `up` where the GGUF stores them in
+    different formats."""
 
     g = f"blk.{layer}."
     gate = _matrix(gguf, g + "ffn_gate_exps.weight", (experts * width, hidden))
     up = _matrix(gguf, g + "ffn_up_exps.weight", (experts * width, hidden))
-    if gguf.info(g + "ffn_gate_exps.weight").type_id != gguf.info(g + "ffn_up_exps.weight").type_id:
-        raise ValueError(f"{g}: expert gate and up banks are stored in different formats")
-    both = _stacked([gate, up], f"{g}ffn_gate_exps+ffn_up_exps")
-    up_base = experts * width
-    spans = []
-    for e in range(experts):
-        spans += [(e * width, (e + 1) * width), (up_base + e * width, up_base + (e + 1) * width)]
-    return select_rows(both, tuple(spans))
+    both = expert_gate_up(gate, up, f"{g}ffn_gate_exps+ffn_up_exps", experts, width)
+    if both is None:
+        return [("gate", width, gate), ("up", width, up)]
+    return [("gate_up", 2 * width, both)]
 
 
 def table_tensors(table: GGUFFile, config: dict) -> list[tuple[str, int]]:
@@ -855,9 +800,9 @@ def table_tensors(table: GGUFFile, config: dict) -> list[tuple[str, int]]:
     width = config["engram_head_dim"]
     for name, count in parts:
         info = table.info(name)
-        if info.shape != (count, width) or info.type_name != "IQ4_NL":
+        if info.shape != (count, width):
             raise ValueError(f"{table.path}: {name} is {info.type_name} {info.shape}; "
-                             f"expected IQ4_NL ({count}, {width})")
+                             f"expected ({count}, {width})")
     return parts
 
 
@@ -865,21 +810,9 @@ def engram_table_source(table: GGUFFile, config: dict) -> LogicalSource:
     """The Engram GGUF's rows as one table, every Engram block's rows in order."""
 
     width = config["engram_head_dim"]
-    parts = [block_source(table, name, (count, width), rows())
+    parts = [table_source(table, name, (count, width))
              for name, count in table_tensors(table, config)]
-    return _stacked(parts, f"{table.path}:engram") if len(parts) > 1 else parts[0]
-
-
-def table_digest(table: GGUFFile, config: dict) -> str:
-    """SHA-256 of the Engram rows' bytes, which the artifact stores unchanged, row for row."""
-
-    digest = hashlib.sha256()
-    step = 1 << 28
-    for name, _ in table_tensors(table, config):
-        size = table.info(name).nbytes
-        for begin in range(0, size, step):
-            digest.update(table.tensor_bytes(name, begin, min(begin + step, size)))
-    return digest.hexdigest()
+    return stacked(parts, f"{table.path}:engram") if len(parts) > 1 else parts[0]
 
 
 def gguf_image_router_bias(gguf: GGUFShards, layers: int, experts: int) -> LogicalSource:
@@ -946,7 +879,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     if gguf is None:
         raise ValueError("DeepSeek-V4.1 converts its text component from --source gguf=SHARD1")
     edits = edited_tensors(edit, int(config["num_hidden_layers"])) if edit is not None else {}
-    config = with_gguf_expert_count(config, gguf)
+    config = with_stored_experts(config, gguf, "deepseek41.expert_count", "n_routed_experts",
+                                 "num_experts_per_tok")
     validate(gguf, config)
     constants = engram_constants(gguf, config)
     config["engram"] = {"multipliers": constants["multipliers"], "primes": constants["primes"],
@@ -1018,8 +952,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
         g, m = f"blk.{index}.", p + "moe/"
         vector(m + "router", g + "ffn_gate_inp.weight", (e, h), file=file)
         vector(m + "router_bias", g + "exp_probs_b.bias", (e,), file=file)
-        matrix(m + "gate_up", None, (e * 2 * w, h), (m + "input",),
-               expert_gate_up(file, index, e, w, h))
+        for name, rows, source in expert_banks(file, index, e, w, h):
+            matrix(m + name, None, (e * rows, h), (m + "input",), source)
         matrix(m + "down", g + "ffn_down_exps.weight", (e * h, w), (m + "product",), file=file)
         matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (w, h), (m + "input",), file=file)
         matrix(m + "shared_up", g + "ffn_up_shexp.weight", (w, h), (m + "input",), file=file)
@@ -1125,13 +1059,46 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     return model
 
 
+def pair_major_tiles(pack: SafetensorsSource, tensor: str,
+                     shape: tuple[int, int, int, int]) -> LogicalSource:
+    """The trellis words ``[count, k/16, n/16, words]`` of a routed expert bank that an STQ pack
+    stores in sushi's pair-major order (`trellis_pm`, ``[count, n/32, k/16, 2, words]``: an expert's
+    tiles by pairs of output tiles): the same words, whole tiles moved."""
+
+    count, inputs, outputs, words = shape
+    info = pack.describe(tensor)
+    stored = (count, outputs // 2, inputs, 2, words)
+    if info.dtype != "U16" or outputs % 2 or tuple(info.shape) != stored:
+        raise ValueError(f"{tensor}: expected U16 {stored}, found {info.dtype} {list(info.shape)}")
+    size = inputs * outputs * words
+    # The writer asks for a few hundred tiles at a time, in order: keep the last expert.
+    last: tuple[int, torch.Tensor] | None = None
+
+    def expert(index: int) -> torch.Tensor:
+        nonlocal last
+        held = last
+        if held is None or held[0] != index:
+            tiles = pack.read_flat(tensor, index * size, (index + 1) * size)
+            held = last = (index, tiles.reshape(stored[1:]).permute(1, 0, 2, 3).reshape(-1))
+        return held[1]
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return pack.read_flat(tensor, 0, 0)
+        return torch.cat([expert(e)[max(begin - e * size, 0):end - e * size]
+                          for e in range(begin // size, (end - 1) // size + 1)])
+
+    return LogicalSource(shape, f"{pack.path}:{tensor}[pack order]", values)
+
+
 def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) -> None:
     """The `dspark` component from an STQ pack's drafter (`mtp.0..2`, the release's names, the
     routed experts in the pack's one expert group): each STQ matrix as its trellis words
     (`NAME/trellis`, UINT16 [in/16][out/16][words], a leading [count] for the grouped output
     projection's groups and the routed experts), input signs (`NAME/suh`, FP16 [in]) and output
-    signs (`NAME/svh`, FP16 [out]), all as stored; the vectors FP32 (BF16 widened exactly), the
-    Markov tables BF16."""
+    signs (`NAME/svh`, FP16 [out]), all as stored, but for routed tiles in sushi's pair-major order
+    (pair_major_tiles), which return to the order above; the vectors FP32 (BF16 widened exactly),
+    the Markov tables BF16."""
 
     from .model import Parameter
 
@@ -1158,8 +1125,13 @@ def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) ->
 
     def stq(name, tensor, k, n, codebook, count=None):
         lead = () if count is None else (count,)
-        direct(name + "/trellis", tensor + ".trellis", lead + (k // 16, n // 16, STQ_WORDS[codebook]),
-               "uint16", ("U16",), exact=True)
+        tiles = lead + (k // 16, n // 16, STQ_WORDS[codebook])
+        if count is not None and pack.has(tensor + ".trellis_pm"):
+            model.add(Parameter(name + "/trellis", tiles,
+                                pair_major_tiles(pack, tensor + ".trellis_pm", tiles),
+                                direct_format="uint16"))
+        else:
+            direct(name + "/trellis", tensor + ".trellis", tiles, "uint16", ("U16",), exact=True)
         direct(name + "/suh", tensor + ".suh", lead + (k,), "fp16", ("F16",), exact=True)
         direct(name + "/svh", tensor + ".svh", lead + (n,), "fp16", ("F16",), exact=True)
 
@@ -1172,7 +1144,8 @@ def _stq_drafter(model, pack: SafetensorsSource, drafter: dict, config: dict) ->
     vector("dspark/confidence", last + "confidence_head.proj.weight", (h + rank,))
     for b in range(drafter["num_hidden_layers"]):
         g, p = f"mtp.{b}.", f"dspark/layers/{b}/"
-        if pack.has(g + "mlp.switch_mlp.gate_proj.g1.trellis"):
+        if any(pack.has(g + "mlp.switch_mlp.gate_proj.g1." + tiles)
+               for tiles in ("trellis", "trellis_pm")):
             raise ValueError(f"{pack.path}: drafter block {b} splits its experts into groups")
         for site, prefix in (("attn", "hc_attention/"), ("ffn", "hc_ffn/")):
             vector(p + prefix + "fn", g + f"hc_{site}_fn", (mixes, hc * h))
@@ -1213,7 +1186,8 @@ def _engram_table(model):
 
 
 def configure_engram(model, recipe, table) -> None:
-    """Bind the IQ4_NL table rows and record the digest of their stored bytes."""
+    """Bind the table's rows as the GGUF stores them, ggml blocks or BF16, and record the digest of
+    their bytes."""
 
     if not isinstance(table, GGUFFile):
         raise ValueError("--source engram must name the release's Engram GGUF")
@@ -1222,18 +1196,19 @@ def configure_engram(model, recipe, table) -> None:
               "engram_num_embeddings": descriptor["layer_rows"],
               "engram_head_dim": descriptor["row_width"]}
     source = engram_table_source(table, config)
-    if source.read_encoded(0, 1).format != TABLE_FORMAT:
-        raise ValueError("the Engram GGUF must hold IQ4_NL rows")
-    descriptor["format"] = TABLE_FORMAT
-    size = sum(table.info(name).nbytes for name, _ in table_tensors(table, config))
+    descriptor["format"] = ("bf16" if source.read_encoded is None
+                            else source.read_encoded(0, 1).format)
+    names = [name for name, _ in table_tensors(table, config)]
+    size = sum(table.info(name).nbytes for name in names)
     print(f"hashing the Engram table ({size / 1e9:.1f} GB)", flush=True)
-    descriptor["table_sha256"] = table_digest(table, config)
+    descriptor["table_sha256"] = table_digest(table, *names)
     if "engram/table" in model.parameters:
-        recipe.assign("engram/table", format=TABLE_FORMAT, method=import_encoded, source=source)
+        assign_matrix(recipe, "engram/table", source, None)
 
 
 def deepseek_v41_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks, the vision tower's its BF16 values; vectors are FP32 (the
+    """Every matrix keeps its GGUF blocks, or its BF16 values where the GGUF stores
+    floating-point words, the vision tower's its BF16 values; vectors are FP32 (the
     drafter's Markov tables BF16, as stored). A block's query-latent and key/value projections share one parent when the GGUF stores
     them in one format, as do the shared expert's gate and up rows, the drafter's blocks as the
     backbone's. The Engram table keeps its IQ4_NL rows (`--source engram`, always read: the model
@@ -1259,9 +1234,8 @@ def deepseek_v41_gguf(model, recipe, sources):
             recipe.assign(name, format=parameter.direct_format, method=cast_direct,
                           source=parameter.source)
             continue
-        fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-        recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                      **({"activation_policy": "AllowA8"} if parameter.projection else {}))
+        formats[name] = assign_matrix(recipe, name, parameter.source,
+                                      "AllowA8" if parameter.projection else None)
     config = model.config
     blocks = [f"text/layers/{i}/" for i in range(config["num_hidden_layers"])]
     if "dspark" in model.components and "stq" not in model.components["dspark"]["config"]:
@@ -1272,9 +1246,8 @@ def deepseek_v41_gguf(model, recipe, sources):
         if formats[pair[0]] == formats[pair[1]]:
             recipe.group(pair)
         pair = [p + "moe/shared_gate", p + "moe/shared_up"]
-        if formats[pair[0]] != formats[pair[1]]:
-            raise ValueError(f"{p}: shared gate and up are stored in different formats")
-        recipe.group(pair)
+        if formats[pair[0]] == formats[pair[1]]:
+            recipe.group(pair)
     if "vision" in model.components:
         for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
             recipe.group([f"vision/layers/{i}/mlp/gate", f"vision/layers/{i}/mlp/up"])
@@ -1333,6 +1306,13 @@ def loop_config(adapter, config: dict, *, passes: int = 2, cd_omega: float = 0.0
         raise ValueError(f"--loop-passes must lie in 1..{LOOP_MAX_PASSES}")
     if not isfinite(cd_omega) or cd_reference not in ("previous", "first"):
         raise ValueError("LoopCD takes a finite weight and the reference previous or first")
+    # An adapter without the parts keeps the config it had before they existed.
+    parts = {}
+    if adapter.horizon:
+        parts["horizon"] = True
+    if adapter.halt is not None:
+        parts["halting"] = {"threshold": adapter.halt.threshold,
+                            "min_depth": adapter.halt.min_depth}
     return {
         "architectures": [LOOP_ARCHITECTURE],
         "core_layers": [begin, end],
@@ -1346,7 +1326,18 @@ def loop_config(adapter, config: dict, *, passes: int = 2, cd_omega: float = 0.0
         "passes": passes,
         "loop_cd": {"omega": float(cd_omega), "reference": cd_reference},
         "source": adapter.source,
+        **parts,
     }
+
+
+def _horizon_source(store, keys, hc: int, hidden: int) -> LogicalSource:
+    """Rows of a gate's additions: per key each stream's value over its channels, zeros for None."""
+    def read(begin, end):
+        rows = [store.read_flat(key, 0, hc).to(torch.float32) if key else torch.zeros(hc)
+                for key in keys]
+        return torch.cat(rows).repeat_interleave(hidden)[begin:end]
+
+    return LogicalSource((len(keys), hc * hidden), f"{store.path}:{keys}", read)
 
 
 def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
@@ -1356,7 +1347,11 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
     hidden] and shared projection down [rank, 2 hidden], up [hidden, rank], and each core and coda
     layer's updates loop/layers/L/<role>_lora/down [rank, inputs] and up [outputs, rank] (the
     grouped output projection's per group, output_a_lora/<g>/). The export keeps its matrices as
-    [inputs, rank] and [rank, outputs]; the overlay stores their transposes, rank-major."""
+    [inputs, rank] and [rank, outputs]; the overlay stores their transposes, rank-major. Gates that
+    depend on the passes left add loop/entry/{q-1}/state_gate_remaining and mix_gate_remaining
+    [counts, hc hidden], each stream's value repeated over its channels, and a halting head
+    loop/halt/weight [hidden], streams [hc] (the weights the streams collapse by, a softmax head's
+    after it) and bias [1]."""
     from .loop_adapter import stream_lora_keys
     from .model import Model, Parameter
 
@@ -1365,7 +1360,10 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                                                   cd_omega=cd_omega, cd_reference=cd_reference),
                             "target": "text"}},
                   overlay_target=config)
-    used = {id(store): set() for store in (adapter.entry, *adapter.lora.values())}
+    stores = [adapter.entry, *adapter.lora.values()]
+    if adapter.halt is not None:
+        stores.append(adapter.halt.store)
+    used = {id(store): set() for store in stores}
 
     def add(name, store, key, shape, *, source_shape=None, transpose=False):
         used[id(store)].add(key)
@@ -1385,6 +1383,25 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                 source_shape=(hc, h))
         add(prefix + "down", adapter.entry, f"entry.p{q}.a", (rank, 2 * h), transpose=True)
         add(prefix + "up", adapter.entry, f"entry.p{q}.b", (h, rank), transpose=True)
+        if adapter.horizon:
+            stems = adapter.horizon_keys(q)
+            for field, role in (("gs", "state_gate"), ("gm", "mix_gate")):
+                keys = [stem and f"{stem}.{field}" for stem in stems]
+                used[id(adapter.entry)].update(key for key in keys if key)
+                model.add(Parameter(f"loop/{prefix}{role}_remaining", (len(keys), hc * h),
+                                    _horizon_source(adapter.entry, keys, hc, h),
+                                    direct_format="fp32", residency="loop"))
+    if adapter.halt is not None:
+        store = adapter.halt.store
+        add("halt/weight", store, "w_halt", (h,))
+        add("halt/bias", store, "b_halt", (1,))
+        used[id(store)].add("stream_w")
+        weights = store.read_flat("stream_w", 0, hc).to(torch.float64)
+        if adapter.halt.softmax:
+            weights = torch.softmax(weights, dim=0)
+        model.add(Parameter("loop/halt/streams", (hc,),
+                            array_source(weights.to(torch.float32), f"{store.path}:stream_w"),
+                            direct_format="fp32", residency="loop"))
     modules = loop_modules(config)
     r = adapter.lora_rank
     for layer in [*range(*adapter.core), *adapter.coda]:
@@ -1396,7 +1413,7 @@ def build_loop_overlay(base, adapter, *, passes: int = 2, cd_omega: float = 0.0,
                 prefix = f"layers/{layer}/{role}_lora/" + (f"{g}/" if target == "wo_a" else "")
                 add(prefix + "down", store, key + ".lora_a", (r, inputs), transpose=True)
                 add(prefix + "up", store, key + ".lora_b", (outputs, r), transpose=True)
-    for store in (adapter.entry, *adapter.lora.values()):
+    for store in stores:
         unused = sorted(set(store.weight_map) - used[id(store)])
         if unused:
             raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")

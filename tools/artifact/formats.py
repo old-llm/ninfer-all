@@ -64,7 +64,16 @@ class GgufFormat:
 
 
 @dataclass(frozen=True, slots=True)
-class CodedBf16Format:
+class RowBlockFormat:
+    """One row consists of complete, independently decodable blocks."""
+
+    name: str
+    block_elements: int
+    block_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class CodedBf16Format(RowBlockFormat):
     """BF16 values in 12 bits each, exactly, in whole blocks per row.
 
     A block of N values is their N low bytes; N / 2 bytes of 4-bit codes, the sign above three bits
@@ -75,13 +84,9 @@ class CodedBf16Format:
     range.
     """
 
-    name: str
-    block_elements: int
-    block_bytes: int
-
 
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | CodedBf16Format
+    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | RowBlockFormat
 )
 
 
@@ -138,6 +143,20 @@ GGUF_NVFP4 = GgufFormat("gguf_nvfp4", 40, 64, 36)
 # byte i, 80 + 8 t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h; digit t of byte
 # q is ((q * 3^t) mod 256) * 3 >> 8.
 GGUF_PTQ1_0 = GgufFormat("gguf_ptq1_0", 143, 128, 28)
+# One bit over {-1, +1} * d, 128 per block: the binary16 d, then value j at bit j % 8 of byte j / 8.
+GGUF_Q1_0 = GgufFormat("gguf_q1_0", 41, 128, 18)
+# Unsigned codes c standing for c * d + m, 32 per block: the binary16 d and m, (Q5_1: the word of fifth
+# bits,) then value j < 16 in the low nibble of byte j and value j + 16 in its high nibble.
+GGUF_Q4_1 = GgufFormat("gguf_q4_1", 3, 32, 20)
+GGUF_Q5_1 = GgufFormat("gguf_q5_1", 7, 32, 24)
+# Agention's trellis types (https://gitlab.com/agentionai-group/llama.cpp): 128 values of one binary16 d,
+# then a circular bit stream whose steps select points of a fixed codebook.
+GGUF_TQ2_T = GgufFormat("gguf_tq2_t", 144, 128, 34)
+GGUF_TQK6 = GgufFormat("gguf_tqk6", 145, 128, 26)
+GGUF_TQK7 = GgufFormat("gguf_tqk7", 146, 128, 30)
+GGUF_TQP5 = GgufFormat("gguf_tqp5", 147, 128, 42)
+GGUF_TQP6 = GgufFormat("gguf_tqp6", 148, 128, 50)
+GGUF_TQP7 = GgufFormat("gguf_tqp7", 149, 128, 58)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
 
@@ -188,6 +207,15 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_MXFP4,
             GGUF_NVFP4,
             GGUF_PTQ1_0,
+            GGUF_Q1_0,
+            GGUF_Q4_1,
+            GGUF_Q5_1,
+            GGUF_TQ2_T,
+            GGUF_TQK6,
+            GGUF_TQK7,
+            GGUF_TQP5,
+            GGUF_TQP6,
+            GGUF_TQP7,
         )
     }
 )
@@ -197,6 +225,13 @@ GGUF_FORMATS_BY_TYPE = MappingProxyType(
 CODED_BF16_FORMATS = MappingProxyType(
     {item.name: item for item in (BF16_C12_G256, BF16_C12_G320)}
 )
+FRACTIONAL_Q4_G256_MMA = RowBlockFormat("fractional_q4_g256_mma", 256, 132)
+FRACTIONAL_Q4_G256 = RowBlockFormat("fractional_q4_g256", 256, 132)
+ROW_BLOCK_FORMATS = MappingProxyType({
+    **CODED_BF16_FORMATS,
+    FRACTIONAL_Q4_G256_MMA.name: FRACTIONAL_Q4_G256_MMA,
+    FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
+})
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -204,7 +239,7 @@ NUMERIC_FORMATS = MappingProxyType(
         **NVFP4_FORMATS,
         **FP8_ROW_FORMATS,
         **GGUF_FORMATS,
-        **CODED_BF16_FORMATS,
+        **ROW_BLOCK_FORMATS,
     }
 )
 
@@ -297,6 +332,10 @@ __all__ = [
     "FP8_ROW_FORMATS",
     "GGUF_FORMATS",
     "CODED_BF16_FORMATS",
+    "ROW_BLOCK_FORMATS",
+    "RowBlockFormat",
+    "FRACTIONAL_Q4_G256",
+    "FRACTIONAL_Q4_G256_MMA",
     "GGUF_FORMATS_BY_TYPE",
     "NUMERIC_FORMATS",
     "DirectFormat",

@@ -61,7 +61,9 @@ struct MoeWeights {
     WeightId routed_down, routed_up;
     WeightId shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down;
-    std::vector<WeightId> gate_up_shares, down_shares;
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
 };
 
 struct LayerWeights {
@@ -85,6 +87,10 @@ struct LoadOptions {
     std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning; // which experts those bytes hold
     std::vector<double> expert_split;
     std::vector<std::vector<std::uint64_t>> expert_counts;

@@ -37,7 +37,6 @@ layouts.
 
 from __future__ import annotations
 
-import hashlib
 from math import prod
 
 import numpy as np
@@ -46,16 +45,22 @@ import torch
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 from .gguf_blocks import (
+    FLOAT_WORDS,
     GGML_Q8_0,
     _dequantize,
     _vision_source,
+    assign_matrix,
     block_format,
     block_source,
     dequantize_q8_0,
     q2_native_source,
     q8_native_source,
     quantize_q8_0,
+    refuse_rotated,
+    table_digest,
+    table_source,
 )
+from .gguf_blocks import matrix_source as stored_matrix
 from .methods import cast_direct, import_encoded
 from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
@@ -606,6 +611,9 @@ def validate(gguf: GGUFFile, config: dict, source_layers: tuple[int, ...] | None
         vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
         if (info.shape != shape and not vector) or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
+    if rotated(gguf) != bool(config.get("expert_rotation", False)):
+        raise ValueError(f"{gguf.path}: the GGUF's rotated experts and the model's config disagree "
+                         "(with_gguf_expert_count)")
     if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
 
@@ -647,6 +655,9 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
             f"mtp component {experts}"
         )
     block = nextn_block(gguf)
+    for name in gguf.tensors:
+        if name.startswith(f"blk.{block}."):
+            refuse_rotated(gguf.kv, name)
     fused = fused_layout(gguf)
     expected = expected_mtp_tensors(experts, config=config, fused=fused, block=block)
     if config is None:
@@ -673,6 +684,49 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
         raise ValueError(f"{gguf.path}: the data section is truncated")
 
 
+# The rotation Agention's trellis experts read their inputs through (Gyro releases): the signs, then
+# the normalized Walsh-Hadamard transform of each 128 consecutive values.
+ROTATION_BLOCK = 128
+ROTATION_HEADER = {
+    "prism.hadamard.version": 1,
+    "prism.hadamard.block_size": ROTATION_BLOCK,
+    "prism.hadamard.transform": "normalized-sylvester-walsh-hadamard",
+    "prism.hadamard.axis": "input-last-dimension",
+    "prism.hadamard.sign_mode": "explicit",
+}
+
+
+def rotated(gguf: GGUFFile) -> bool:
+    return any(key.startswith("prism.hadamard.") for key in gguf.kv)
+
+
+def rotation_signs(gguf: GGUFFile, layers: int, hidden: int, width: int) -> dict[str, np.ndarray]:
+    """The +-1 signs of the routed experts' inputs and middles, the only matrices the engine rotates:
+    every bank of the GGUF's `layers` text layers, no other tensor."""
+
+    for key, expected in ROTATION_HEADER.items():
+        if gguf.kv.get(key) != expected:
+            raise ValueError(f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}")
+    banks = {f"blk.{layer}.ffn_{role}_exps.weight"
+             for layer in range(layers) for role in ("gate", "up", "down")}
+    names = set(gguf.kv.get("prism.hadamard.weight_names") or ())
+    if names != banks or gguf.kv.get("prism.hadamard.inverse_weight_names"):
+        raise ValueError(f"{gguf.path}: the rotated tensors are not the text layers' expert banks "
+                         f"({sorted(names ^ banks)[:3]})")
+    words = sorted(name for name in banks if name in gguf.tensors
+                   and gguf.info(name).type_id in FLOAT_WORDS)
+    if words:
+        raise ValueError(f"{gguf.path}: rotated experts run from ggml blocks, not from "
+                         f"floating-point banks ({words[:3]})")
+    widths = [int(w) for w in gguf.kv.get("prism.hadamard.sign_widths") or ()]
+    values = np.asarray(gguf.kv.get("prism.hadamard.sign_values") or (), dtype=np.float32)
+    if sorted(widths) != sorted({hidden, width}) or values.size != sum(widths) or not np.all(
+            np.abs(values) == 1) or hidden % ROTATION_BLOCK or width % ROTATION_BLOCK:
+        raise ValueError(f"{gguf.path}: the rotation needs {hidden} and {width} signs of +-1")
+    signs = dict(zip(widths, np.split(values, np.cumsum(widths)[:-1])))
+    return {"input_signs": signs[hidden], "middle_signs": signs[width]}
+
+
 def _words(gguf: GGUFFile, tensor: str) -> np.ndarray:
     """A direct tensor's values as float32, row-major."""
 
@@ -690,46 +744,6 @@ def _norm(gguf: GGUFFile, tensor: str, zero_centred: bool) -> LogicalSource:
     return _direct(values - 1.0 if zero_centred else values, torch.bfloat16, tensor)
 
 
-def _bf16_rows(gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap,
-               columns: np.ndarray | None = None) -> LogicalSource:
-    """Selected rows of a direct matrix, as BF16 (BF16 words are kept exactly), their columns in
-    the logical order (stored column c is logical input element ``columns[c]``)."""
-
-    info = gguf.info(tensor)
-    flat = (prod(info.shape[:-1]), info.shape[-1])
-    dtype = {TYPE_BF16: np.dtype("<u2"), TYPE_F16: np.dtype("<f2"),
-             TYPE_F32: np.dtype("<f4")}[info.type_id]
-    if flat[1] != shape[1]:
-        raise ValueError(f"{tensor}: direct source and logical row widths differ")
-    permutation = None if columns is None else np.argsort(columns)
-
-    def read(begin: int, end: int) -> torch.Tensor:
-        if begin == end:
-            return torch.empty(0, dtype=torch.bfloat16)
-        first, last = begin // shape[1], -(-end // shape[1])
-        index = np.asarray(select(first, last), dtype=np.int64)
-        if index.shape != (last - first,) or index.min() < 0 or index.max() >= flat[0]:
-            raise ValueError(f"{tensor}: selected direct rows exceed the source shape")
-        unique, inverse = np.unique(index, return_inverse=True)
-        words = np.empty((unique.size, flat[1]), dtype=dtype)
-        splits = np.flatnonzero(np.diff(unique) != 1) + 1
-        row_bytes = flat[1] * dtype.itemsize
-        # Read only consecutive selected runs; preflight and chunked output never retain a matrix.
-        for low, high in zip((0, *splits.tolist()), (*splits.tolist(), unique.size)):
-            raw = gguf.tensor_bytes(tensor, int(unique[low]) * row_bytes,
-                                    (int(unique[high - 1]) + 1) * row_bytes)
-            words[low:high] = raw.view(dtype).reshape(high - low, flat[1])
-        words = words[inverse]
-        if permutation is not None:
-            words = words[:, permutation]
-        words = np.ascontiguousarray(words)
-        values = (torch.from_numpy(words.view(np.int16)).view(torch.bfloat16)
-                  if info.type_id == TYPE_BF16 else torch.from_numpy(words).to(torch.bfloat16))
-        return values.reshape(-1)[begin - first * shape[1]:end - first * shape[1]]
-
-    return LogicalSource(shape, f"{tensor}[{info.type_name}]{list(shape)}", read)
-
-
 def matrix_source(
     gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap,
     columns: np.ndarray | None = None,
@@ -737,9 +751,9 @@ def matrix_source(
     """Rows of a stored matrix: encoded ggml rows (True) or BF16 values (False). ``columns`` is the
     stored input order of a matrix over permuted columns (block_source)."""
 
-    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
-        return block_source(gguf, tensor, shape, select, columns), True
-    return _bf16_rows(gguf, tensor, shape, select, columns), False
+    # validate and rotation_signs hold a rotated file to the text layers' expert banks.
+    source = block_source(gguf, tensor, shape, select, columns, rotated=tensor.endswith("_exps.weight"))
+    return source, source.read_encoded is not None
 
 
 def bf16_matrix_source(
@@ -747,9 +761,7 @@ def bf16_matrix_source(
 ) -> tuple[LogicalSource, bool]:
     """A matrix as BF16 values: kept when stored BF16, decoded from its blocks otherwise."""
 
-    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
-        return block_source(gguf, tensor, shape, rows()), False
-    return _bf16_rows(gguf, tensor, shape, rows()), False
+    return block_source(gguf, tensor, shape, rows()), False
 
 
 def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int],
@@ -761,9 +773,7 @@ def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int],
     info = gguf.info(tensor)
     if info.type_id == GGML_Q8_0:
         return block_source(gguf, tensor, shape, rows(first))
-    stored = (block_source(gguf, tensor, shape, rows(first))
-              if info.type_id in GGUF_FORMATS_BY_TYPE
-              else _bf16_rows(gguf, tensor, shape, rows(first)))
+    stored = block_source(gguf, tensor, shape, rows(first))
     columns = shape[1]
     empty = torch.empty(0, dtype=torch.float16)
 
@@ -1077,21 +1087,19 @@ def _group_moe(recipe, m: str, experts: int, formats: dict[str, str]) -> None:
 
 
 def configure_ngram_gguf(model, recipe, table):
-    """Bind BF16, IQ4_NL or Q8_0 table rows and hash their unchanged stored bytes."""
+    """Bind the table's rows as the GGUF stores them, ggml blocks or BF16, and hash their bytes."""
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
-    source = ngram_source(table, descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH))
-    direct = source.read_encoded is None
-    descriptor["format"] = "bf16" if direct else source.read_encoded(0, 1).format
-    if descriptor["format"] not in ("bf16", "gguf_iq4_nl", "gguf_q8_0"):
-        raise ValueError("the n-gram GGUF table must contain BF16, IQ4_NL or Q8_0 rows")
+    source = table_source(table, NGRAM_TENSOR,
+                          (descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH)))
+    descriptor["format"] = ("bf16" if source.read_encoded is None
+                            else source.read_encoded(0, 1).format)
     size = table.info(NGRAM_TENSOR).nbytes
     print(f"hashing the n-gram table ({size / 1e9:.1f} GB)", flush=True)
-    descriptor["table_sha256"] = table_digest(table)
+    descriptor["table_sha256"] = table_digest(table, NGRAM_TENSOR)
     if "ngram/table" in model.parameters:
-        recipe.assign("ngram/table", format=descriptor["format"],
-                      method=cast_direct if direct else import_encoded, source=source)
+        assign_matrix(recipe, "ngram/table", source, None)
 
 
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
@@ -1124,6 +1132,13 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
              else text_sources(gguf, config, model.source_layers))
     for name, (text_source, encoded) in found.items():
         formats[name] = _assign(recipe, name, text_source, encoded, model)
+    if config.get("expert_rotation", False):
+        signs = rotation_signs(gguf, gguf.kv["qwen4exp.block_count"] - (nextn_block(gguf) is not None),
+                               config["hidden_size"], config["moe_intermediate_size"])
+        for layer in range(config["num_hidden_layers"]):
+            for role, values in signs.items():
+                name = f"text/layers/{layer}/moe/{role}"
+                formats[name] = _assign(recipe, name, _direct(values, torch.float32, name), False, model)
     if "mtp" in model.components:
         from .official_recipes import flash_next_mtp_formats
         from .sources.safetensors import SafetensorsSource
@@ -1133,8 +1148,11 @@ def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf
         else:
             mtp = gguf
         experts = model.components["mtp"]["config"].get("num_experts", 0)
-        # Flash-Next's MTP GGUFs keep its geometry check; a Qwen4 MoE block takes the config's.
-        geometry = None if config["hidden_size"] == HIDDEN and mtp is not gguf else config
+        # Flash-Next's MTP GGUFs that share the target's embedding and head keep its geometry check;
+        # a Qwen4 MoE block, or a GGUF with copies of them (Agention's), takes the config's.
+        shared = isinstance(mtp, GGUFFile) and mtp.kv.get("qwen4exp.nextn_shared_target_tensors")
+        geometry = (None if config["hidden_size"] == HIDDEN and mtp is not gguf
+                    and (shared or not isinstance(mtp, GGUFFile)) else config)
         if isinstance(mtp, SafetensorsSource):
             if preserve:
                 raise ValueError("the preservation recipe requires an MTP GGUF; "
@@ -1270,12 +1288,16 @@ def with_mtp_expert_count(config: dict, path) -> dict:
 
 def with_gguf_expert_count(config: dict, path) -> dict:
     """The HF config with the expert count of the GGUF at `path`: an expert-pruned release (the
-    Coder build keeps 256 of 512 per layer) is that model's config with fewer experts."""
+    Coder build keeps 256 of 512 per layer) is that model's config with fewer experts. A GGUF whose
+    routed experts are rotated (rotation_signs) sets `expert_rotation`."""
 
     from copy import deepcopy
 
     with GGUFFile(path) as gguf:
         count = gguf.kv.get("qwen4exp.expert_count")
+        if rotated(gguf):
+            config = deepcopy(config)
+            config.get("text_config", config)["expert_rotation"] = True
     text = config.get("text_config", config)
     if type(count) is not int or count == text.get("num_experts"):
         return config
@@ -1300,32 +1322,6 @@ def check_hash_constants(gguf: GGUFFile, descriptor: dict) -> None:
                              "derives")
 
 
-def ngram_source(gguf: GGUFFile, rows_count: int, row_width: int = NGRAM_WIDTH) -> LogicalSource:
-    """The table's rows: ggml blocks as encoded rows, or a BF16 table's words as values."""
-
-    info = gguf.info(NGRAM_TENSOR)
-    if info.shape == (rows_count, row_width) and info.type_id == TYPE_BF16:
-        def read(begin: int, end: int) -> torch.Tensor:
-            words = gguf.tensor_bytes(NGRAM_TENSOR, 2 * begin, 2 * end)
-            return torch.from_numpy(words).view(torch.bfloat16)
-
-        return LogicalSource(info.shape, f"{gguf.path}:{NGRAM_TENSOR}", read)
-    if info.shape != (rows_count, row_width) or info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{gguf.path}: {NGRAM_TENSOR} is {info.type_name} {info.shape}")
-    return block_source(gguf, NGRAM_TENSOR, (rows_count, row_width), rows())
-
-
-def table_digest(gguf: GGUFFile) -> str:
-    """SHA-256 of the n-gram table's bytes, which the artifact stores unchanged, row for row."""
-
-    size = gguf.info(NGRAM_TENSOR).nbytes
-    digest = hashlib.sha256()
-    step = 1 << 28
-    for begin in range(0, size, step):
-        digest.update(gguf.tensor_bytes(NGRAM_TENSOR, begin, min(begin + step, size)))
-    return digest.hexdigest()
-
-
 RECIPES = {
     "qwen3_8_flash_next_gguf": qwen3_8_flash_next_gguf,
     "qwen3_8_flash_next_gguf_preserve": qwen3_8_flash_next_gguf_preserve,
@@ -1348,7 +1344,6 @@ __all__ = [
     "validate_mtp",
     "with_gguf_expert_count",
     "with_mtp_expert_count",
-    "ngram_source",
     "qwen3_8_flash_next_gguf",
     "qwen3_8_flash_next_gguf_preserve",
     "qwen3_8_flash_next_gsq_q2",

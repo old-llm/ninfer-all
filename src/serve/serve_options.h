@@ -181,8 +181,11 @@ struct ServeOptions {
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8             = false;
     bool nvfp4_w4a8_int     = false;
+    bool int4_w4a8          = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
+    bool fast_prefill       = false;
+    bool gguf_shared_scales = false;
     bool prefill_cublas_projections = true;
     // Explicit total CUDA Graph driver-state allowance in MiB; 0 keeps the computed allowance.
     std::uint64_t cuda_graph_allowance_mib = 0;
@@ -248,6 +251,12 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
+    // ninfer::EngineOptions::prompt_logprobs: score the prompt of /v1/completions echo + logprobs.
+    bool prompt_logprobs = false;
+    // --decision-max-cot-share (0..1, unset = uncapped) and --decision-cot-window (0 = all-time,
+    // default 1000): sliding-window escalation cap shared across decision requests.
+    std::optional<double> decision_max_cot_share;
+    std::size_t decision_cot_window = 1000;
     // --banned-script (repeatable): the scripts whose letters the reply to a request that names
     // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
     std::vector<std::string> banned_scripts;

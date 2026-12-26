@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import pytest
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
 from tools.convert import hy4_flash
-from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
+from tools.convert.sources.gguf import TYPE_BF16, TYPE_F8_E4M3, TYPE_F32, GGUFFile, write_gguf
 from tools.reference import hy4_flash as hy4_ref
 
 TYPE_Q4_0 = 2
@@ -113,11 +114,17 @@ def _hf_config():
     }
 
 
-def _build_synthetic_release(tmp_path: Path):
+def _build_synthetic_release(tmp_path: Path, mixed=False, fp8_table=False, hf_experts=EXPERTS):
+    """`mixed`: the routed and the shared experts' up matrices in Q4_0 beside Q8_0 gates.
+    `fp8_table`: the Engram table in F8_E4M3. `hf_experts`: the checkpoint's experts a block, of which
+    the GGUF keeps EXPERTS."""
+    up_type, up_rows = (TYPE_Q4_0, _q4_0) if mixed else (TYPE_Q8_0, _q8_0)
     rng = np.random.default_rng(1234)
     hf = tmp_path / "hf"
     hf.mkdir()
-    (hf / "config.json").write_text(json.dumps(_hf_config()))
+    config = _hf_config()
+    config["text_config"]["n_routed_experts"] = hf_experts
+    (hf / "config.json").write_text(json.dumps(config))
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     cs = list(bs)
     n = 0
@@ -281,21 +288,23 @@ def _build_synthetic_release(tmp_path: Path):
                 (g + "ffn_routed_up.weight", TYPE_Q8_0, (HIDDEN, EXP_LAT), _q8_0(rng, HIDDEN, EXP_LAT)),
                 (g + "ffn_gate_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_FF, EXP_LAT),
                  _q8_0(rng, EXPERTS * EXP_FF, EXP_LAT)),
-                (g + "ffn_up_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_FF, EXP_LAT),
-                 _q8_0(rng, EXPERTS * EXP_FF, EXP_LAT)),
+                (g + "ffn_up_exps.weight", up_type, (EXPERTS, EXP_FF, EXP_LAT),
+                 up_rows(rng, EXPERTS * EXP_FF, EXP_LAT)),
                 (g + "ffn_down_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_LAT, EXP_FF),
                  _q8_0(rng, EXPERTS * EXP_LAT, EXP_FF)),
                 (g + "ffn_gate_shexp.weight", TYPE_Q8_0, (EXP_FF, HIDDEN), _q8_0(rng, EXP_FF, HIDDEN)),
-                (g + "ffn_up_shexp.weight", TYPE_Q8_0, (EXP_FF, HIDDEN), _q8_0(rng, EXP_FF, HIDDEN)),
+                (g + "ffn_up_shexp.weight", up_type, (EXP_FF, HIDDEN), up_rows(rng, EXP_FF, HIDDEN)),
                 (g + "ffn_down_shexp.weight", TYPE_Q8_0, (HIDDEN, EXP_FF), _q8_0(rng, HIDDEN, EXP_FF)),
             ]
 
     shard1 = tmp_path / "hy4-test-00001-of-00002.gguf"
     shard2 = tmp_path / "hy4-test-00002-of-00002.gguf"
     write_gguf(shard1, kv1, [(n, s, t, a.tobytes()) for n, t, s, a in tensors1])
+    table = (TYPE_Q4_0, _q4_0(rng, total_rows, PLE_HEAD_DIM))
+    if fp8_table:
+        table = (TYPE_F8_E4M3, rng.integers(0, 0x7F, (total_rows, PLE_HEAD_DIM), dtype=np.uint8))
     write_gguf(shard2, {"general.architecture": "hy_v4_flash", "split.no": 1, "split.count": 2}, [
-        ("per_layer_token_embd.weight", (total_rows, PLE_HEAD_DIM), TYPE_Q4_0,
-         _q4_0(rng, total_rows, PLE_HEAD_DIM).tobytes()),
+        ("per_layer_token_embd.weight", (total_rows, PLE_HEAD_DIM), table[0], table[1].tobytes()),
     ])
     return hf, shard1, shard2
 
@@ -349,3 +358,42 @@ def test_hy4_flash_convert_and_reference(tmp_path: Path):
         res = hy4_ref.forward(gguf, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     assert res["logits"].shape == (10, VOCAB)
     assert np.all(np.isfinite(res["logits"]))
+
+
+def test_a_pruned_gguf_with_an_fp8_table_keeps_its_experts_and_codes(tmp_path: Path):
+    hf, shard1, shard2 = _build_synthetic_release(tmp_path, fp8_table=True, hf_experts=2 * EXPERTS)
+    out = tmp_path / "hy4.ninfer"
+    subprocess.run([sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe",
+                    "hy4_flash_gguf", "--source", f"gguf={shard1}", "--components", "text,engram",
+                    "--out", str(out), "--device", "cpu"],
+                   cwd=Path(__file__).resolve().parents[2], check=True)
+    with Artifact(out) as reader, GGUFFile(shard2) as gguf:
+        directory = reader.directory
+        assert directory.components["text"]["config"]["n_routed_experts"] == EXPERTS
+        rows = gguf.stored["per_layer_token_embd.weight"].shape[0]
+        codes = gguf.stored_bytes("per_layer_token_embd.weight", 0, rows * PLE_HEAD_DIM)
+        one = np.tile(np.array([0x00, 0x3C], dtype=np.uint8), (rows, 1))
+        expected = np.concatenate([codes.reshape(rows, PLE_HEAD_DIM), one], axis=1).tobytes()
+        config = directory.components["engram"]["config"]
+        assert config["format"] == "fp8_e4m3fn_row_fp16"
+        assert config["table_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert reader.read_object(directory.bindings["engram/table"]["object"]) == expected
+
+
+def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path):
+    hf, shard1, _ = _build_synthetic_release(tmp_path, mixed=True)
+    out = tmp_path / "hy4.ninfer"
+    subprocess.run([sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe",
+                    "hy4_flash_gguf", "--source", f"gguf={shard1}", "--components", "text,engram",
+                    "--out", str(out), "--device", "cpu"],
+                   cwd=Path(__file__).resolve().parents[2], check=True)
+    with Artifact(out) as reader, GGUFFile(shard1) as gguf:
+        bindings = reader.directory.bindings
+        assert "text/layers/1/moe/gate_up" not in bindings
+        for name, tensor in (("gate", "ffn_gate_exps"), ("up", "ffn_up_exps"),
+                             ("shared_gate", "ffn_gate_shexp"), ("shared_up", "ffn_up_shexp")):
+            stored = reader.object(binding_parts(bindings[f"text/layers/1/moe/{name}"],
+                                                 reader.by_id)[0][0])
+            assert stored.format == ("gguf_q4_0" if "up" in name else "gguf_q8_0")
+            assert (bytes(reader.read_object(stored.id))
+                    == bytes(gguf.tensor_bytes(f"blk.1.{tensor}.weight")))

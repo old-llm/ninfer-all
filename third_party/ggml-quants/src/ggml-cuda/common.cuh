@@ -995,12 +995,6 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int bs = sizeof(block_q2_0);
 };
 
-// NInfer: PTQ1_0 (ggml-org/llama.cpp#29676). Four packed trit digits {0, 1, 2} as signed bytes
-// {-1, 0, 1}; the per-byte subtraction cannot borrow across bytes.
-static __device__ __forceinline__ int ptq1_0_trits_to_signed(const uint32_t q) {
-    return __vsub4(q, 0x01010101);
-}
-
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
     static constexpr int qk = QK_PTQ1_0;
@@ -1103,6 +1097,61 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q6_K> {
     static constexpr int qr = QR6_K;
     static constexpr int qi = QI6_K;
     static constexpr int bs = sizeof(block_q6_K);
+};
+
+// Trellis types (TQ2_T, TQK6, TQK7, TQP5/6/7): 128 weights per block, 32 ints of 4 weights
+// (32 TQ/TQK steps of 4 weights, 64 TQP steps of 2). qi counts those ints (each pairs with one
+// int of q8_1 values); see tq.cuh.
+#define QR_TQ 4
+#define QI_TQ (QK_TQK/QR_TQ)
+static_assert(QK_TQ2_T == QK_TQK, "trellis block sizes differ");
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ2_T> {
+    static constexpr int qk = QK_TQ2_T;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tq2_t);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQK6> {
+    static constexpr int qk = QK_TQK;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tqk6);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQK7> {
+    static constexpr int qk = QK_TQK;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tqk7);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP5> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tqp5);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP6> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tqp6);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQP7> {
+    static constexpr int qk = QK_TQP;
+    static constexpr int qr = QR_TQ;
+    static constexpr int qi = QI_TQ;
+    static constexpr int bs = sizeof(block_tqp7);
 };
 
 template<>
