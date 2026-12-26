@@ -264,7 +264,7 @@ parallel `final`, `v2`, or `new-design` documents.
 Follow the [documentation rules](CONTRIBUTING.md#documentation-describes-the-current-state).
 Write all documentation, site labels and diagrams in English. Link readers to the published guides.
 Update [the catalog](docs/models.md) for new models and [navigation](site/.vitepress/navigation.mjs) for new pages.
-Keep full news in [CHANGELOG](./CHANGELOG) and ten dates in the README. Use **NInfer-all** on slides.
+Keep release history in [CHANGELOG](./CHANGELOG). Use **Ninfer-Roid** on the README and project slides.
 Before each commit, run `python3.11 docs/assets/render.py` from the repository root, and with a
 change of sources `python3.11 scripts/check-include-boundaries.py` and
 `python3.11 scripts/check-test-entries.py`.

@@ -1,4 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 47 32">
-  <path fill="#2059d7" d="M10 4h9L9 28H0zM24 4h9L23 28h-9z"/>
-  <path fill="#007d72" d="M38 4h9L37 28h-9z"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-label="Ninfer-Roid">
+  <rect width="48" height="48" rx="12" fill="#0b2333"/>
+  <path d="M12 36V12h6l12 15V12h6v24h-6L18 21v15z" fill="#61e4bb"/>
+  <circle cx="33" cy="9" r="3" fill="#ffba66"/>
 </svg>

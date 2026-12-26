@@ -1,15 +1,21 @@
 # HTTP serving
 
-Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
-The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
-For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort, call tools and, with `--structured-output`, ask for a JSON response format. Video is unavailable.
-For [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#endpoints), use its WebSocket or step endpoint.
+Use the [Ninfer-Roid launch guide](run-nano.md) for Nano 95B with a mixed pair of GPUs.
+The default address is `http://127.0.0.1:8080`. Check [readiness](server-endpoints.md#startup-readiness)
+before sending a request.
+
+The bundled Nano configuration uses host experts and a small context. It provides a
+single-device starting point with the v4 artifact in `models/`.
 
 ```bash
-ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
+./build-roid/apps/ninfer-serve --config configs/nemochonk-nano-host.ini
 ```
 
-[Send a first request](https://iamwavecut.github.io/ninfer-all/#quick-start) · [Troubleshoot startup](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
+[Mistral 5 Nano](mistral5.md) supports tools, multiple reasoning levels and image input with
+`--vision`. Use `--structured-output` for structured replies. For other model families see
+[launch recipes](recipes.md). [Dexter-1](dexter.md#endpoints) uses a WebSocket or step endpoint.
+
+[Send a first request](run-nano.md#check-the-client-path) · [Troubleshoot startup](troubleshooting.md)
 
 ## Interfaces and server settings
 

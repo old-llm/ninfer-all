@@ -1,5 +1,10 @@
 # Mistral 5 Nano Preview
 
+[Ninfer-Roid setup](run-nano.md) · [Live performance](live-performance.md) · [Peer memory correction](peer-workspace.md)
+
+The hardware tables below describe specific reference configurations. Use the live performance
+guide for the V3 service measurements and their limitations.
+
 [NemoChonk Nano 95B-A7B Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
 is Mistral and NVIDIA's 95.2B model with 6.7B active parameters. NInfer runs this Nano geometry
 on one CUDA GPU, or with its host or disk experts divided over several

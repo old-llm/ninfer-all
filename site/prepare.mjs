@@ -24,14 +24,14 @@ for (const file of files.split('\0')) {
 }
 // Keep one entry per date in Git. Give the web edition a navigable timeline.
 const changelog = readFileSync('../CHANGELOG', 'utf8')
-const intro = readFileSync('../README.md', 'utf8').split("## What's New\n")[1]?.split('\n## ')[0] || ''
+// The fork's landing page follows its operator guide. Preserve the historical release timeline.
+const overview = readFileSync('../README.md', 'utf8')
+for (const page of ['run-nano', 'live-performance', 'peer-workspace']) {
+  if (!overview.includes(`(docs/${page}.md)`)) throw new Error(`Missing Ninfer-Roid guide link: ${page}`)
+}
 const dates = Array.from(changelog.matchAll(/^- \*\*(\d{4}-\d{2}-\d{2}):\*\* /gm), match => match[1])
-const highlights = Array.from(intro.matchAll(/^- \*\*(\d{4}-\d{2}-\d{2})\*\* /gm), match => match[1])
 if (!dates.length || dates.some((date, index) => index > 0 && date >= dates[index - 1])) {
   throw new Error('Keep one CHANGELOG entry per date in descending order.')
-}
-if (highlights.join() !== dates.slice(0, 10).join() || !intro.includes('[Full changelog](./CHANGELOG)')) {
-  throw new Error("Update What's New in README.md with the ten latest CHANGELOG dates and a link to the full file.")
 }
 let month
 const timeline = changelog.replace(/^- \*\*(\d{4}-\d{2})-(\d{2}):\*\* (.+)$/gm, (_, yearMonth, day, entry) => {

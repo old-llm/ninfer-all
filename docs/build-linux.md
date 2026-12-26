@@ -1,9 +1,10 @@
-# Build NInfer-all on Linux
+# Build Ninfer-Roid on Linux
 
-For a ready-to-run build, [install the Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html).
-Check the [GPU targets](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) before selecting a toolchain.
+For Nano 95B on a Turing and Ada pair, follow the [dual-architecture build](run-nano.md#build-both-cuda-targets).
+For another card, check the [GPU targets](gpus.md#architectures) before selecting the toolchain.
+The fork builds from the current source tree. Prebuilt packages referenced in the historical
+platform notes may contain an earlier engine.
 
-This guide runs NInfer on Linux from the published container image, or builds it natively.
 Set `CMAKE_CUDA_ARCHITECTURES` to one target or a
 [semicolon-separated list of compatible targets](#cards-of-several-architectures-in-one-pipeline).
 

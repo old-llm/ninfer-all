@@ -8,15 +8,20 @@ function group(text, entries, collapsed = true) {
 }
 
 export const sidebar = [
-  group('Get started', [
+  group('Ninfer-Roid', [
     ['Overview', '/'],
-    ['Documentation', '/docs/'],
+    ['Operator guide', '/docs/'],
+    ['Run Nano 95B', 'run-nano'],
+    ['Live performance', 'live-performance'],
+    ['Peer workspace correction', 'peer-workspace']
+  ], false),
+  group('Reference', [
     ['Supported GPUs', 'gpus'],
     ['Choose a model', 'choose'],
     ['Model downloads', 'models'],
     ['Launch recipes', 'recipes'],
     ['Troubleshooting', 'troubleshooting']
-  ], false),
+  ]),
   group('Install and build', [
     ['Docker', 'docker'],
     ['Linux package', 'release-archive-linux'],

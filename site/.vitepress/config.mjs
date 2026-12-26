@@ -6,7 +6,8 @@ import { defineConfig } from 'vitepress'
 import { sidebar } from './navigation.mjs'
 import { checkLinks } from '../check.mjs'
 
-const repository = 'https://github.com/iamwavecut/ninfer-all'
+const repository = 'https://github.com/old-llm/ninfer-all'
+const revision = process.env.NINFER_DOCS_REF || 'astra/nano95b-peer-workspace-20261226'
 const base = '/ninfer-all/'
 const published = 'https://iamwavecut.github.io' + base
 
@@ -44,7 +45,7 @@ function repositoryLinks(md) {
         const file = statSync(posix.join('..', path), { throwIfNoEntry: false })
         if (!file) throw new Error(`${env.relativePath}: missing repository link ${href}`)
         const kind = file.isDirectory() ? 'tree' : 'blob'
-        link.attrSet('href', `${repository}/${kind}/master${url.pathname}${suffix}`)
+        link.attrSet('href', `${repository}/${kind}/${revision}${url.pathname}${suffix}`)
       }
     }
     return render(tokens, index, options, env, self)
@@ -65,9 +66,9 @@ function diagrams(md) {
 }
 
 export default defineConfig({
-  title: 'NInfer-all',
+  title: 'Ninfer-Roid',
   lang: 'en-US',
-  description: 'Run language models on NVIDIA GPUs with NInfer-all.',
+  description: 'Build and operate Nano 95B on mixed NVIDIA GPUs with Ninfer-Roid.',
   base,
   buildEnd: checkLinks,
   transformPageData(page) {
@@ -87,11 +88,10 @@ export default defineConfig({
     search: { provider: 'local' },
     outline: [2, 3],
     nav: [
-      { text: 'Guides', link: '/docs/' },
-      { text: 'Models', link: '/docs/models' },
-      { text: 'API', link: '/docs/serving' },
-      { text: 'Changelog', link: '/changelog' },
-      { text: 'Sponsor', link: 'https://github.com/sponsors/iamwavecut' }
+      { text: 'Operator guide', link: '/docs/' },
+      { text: 'Run Nano', link: '/docs/run-nano' },
+      { text: 'Performance', link: '/docs/live-performance' },
+      { text: 'Peer memory', link: '/docs/peer-workspace' }
     ],
     socialLinks: [{ icon: 'github', link: repository }],
     sidebar
