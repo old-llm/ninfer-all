@@ -2695,6 +2695,35 @@ int main() {
         failures += check(resolve_prompt_semantics(request, defaults).lora->empty(),
                           "an empty lora list was refused on a server without adapters");
     }
+    {
+        // Experimental Mistral 5 Nano wide pairs: default off, explicit spec mtp + two drafts.
+        failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.mtp_wide_pairs,
+                          "--mtp-wide-pairs must default off");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                 "--draft-tokens", "2", "--mtp-wide-pairs"})
+                              .speculative.mtp_wide_pairs,
+                          "server lost --mtp-wide-pairs");
+        failures += check(!parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                  "--draft-tokens", "2", "--mtp-wide-pairs",
+                                  "--no-mtp-wide-pairs"})
+                               .speculative.mtp_wide_pairs,
+                          "server did not accept --no-mtp-wide-pairs");
+        for (const std::vector<std::string>& args :
+             {std::vector<std::string>{"--mtp-wide-pairs"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-tokens", "1", "--mtp-wide-pairs"},
+              std::vector<std::string>{"--spec", "mtp", "--draft-tokens", "3", "--mtp-wide-pairs"},
+              std::vector<std::string>{"--spec", "dflash2", "--draft-tokens", "2",
+                                       "--mtp-wide-pairs"}}) {
+            std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+            full.insert(full.end(), args.begin(), args.end());
+            bool rejected = false;
+            try {
+                (void)parse(full);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted --mtp-wide-pairs outside "
+                                        "--spec mtp --draft-tokens 2");
+        }
+    }
     failures += launch_configuration_tests();
 
     return failures == 0 ? 0 : 1;

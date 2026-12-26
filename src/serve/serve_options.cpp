@@ -651,6 +651,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                --draft-tokens or half of them; with DSpark or\n"
            "                                DFlash2 on Inkling 2 a lone request's round takes\n"
            "                                1..--draft-tokens drafts\n"
+           "  --mtp-wide-pairs               experimental, default off, Mistral 5 Nano\n"
+           "                                only: keep both MTP drafts for each of exactly\n"
+           "                                two concurrent decoding requests and use a\n"
+           "                                wide pair verification graph; requires --spec\n"
+           "                                mtp --draft-tokens 2\n"
            "  --mtp-attention-window auto|N the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
            "                                whole history; verification is unchanged; 0\n"
@@ -1862,6 +1867,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
                 options.speculative.mtp_policy = on ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
+            })) {
+            continue;
+        }
+        if (product::switch_option(arg, "mtp-wide-pairs", [&](bool on) {
+                options.speculative.mtp_wide_pairs = on;
             })) {
             continue;
         }

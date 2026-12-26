@@ -100,6 +100,10 @@ struct SpeculativeOptions {
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // Experimental, default off, Mistral 5 Nano only: keep two MTP drafts for each of exactly
+    // two concurrent decoding requests (three-token verification rows) and capture the wide
+    // pair graph; three or more decoding requests keep the legacy one-draft limit.
+    bool mtp_wide_pairs = false;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
     // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.

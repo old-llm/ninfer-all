@@ -83,6 +83,11 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
                              "--draft-min-p requires --spec mtp, dflash2, dspine, dspark or no "
                              "--spec");
     }
+    if (options.mtp_wide_pairs &&
+        (options.backend != SpeculativeBackend::Mtp || options.draft_tokens != 2)) {
+        throw OptionConflict({"mtp-wide-pairs", "spec", "draft-tokens"},
+                             "--mtp-wide-pairs requires --spec mtp --draft-tokens 2");
+    }
     if (options.backend == SpeculativeBackend::DSpine && options.draft_model.empty()) {
         throw OptionConflict({"spec", "draft-model"},
                              "--spec dspine requires --draft-model PATH, the DSpine drafter "

@@ -208,6 +208,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         .record_profile     = hybrid.record_profile});
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    if (spec.mtp_wide_pairs && (!mtp || spec.draft_tokens != 2)) {
+        throw std::invalid_argument("Mistral 5: --mtp-wide-pairs requires --spec mtp "
+                                    "--draft-tokens 2");
+    }
+    if (spec.mtp_wide_pairs && model->flash) {
+        throw std::invalid_argument("Mistral 5: --mtp-wide-pairs is Nano only");
+    }
     Options run;
     run.max_context   = options.max_context;
     run.kv_form       = form;
@@ -218,7 +225,15 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.mtp_tokens    = spec.draft_tokens;
     run.lookup_tokens = lookup_round_width(spec, 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
                                            "Mistral 5");
-    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens));
+    run.mtp_wide_pairs = mtp_wide_pairs_enabled(!model->flash, spec.mtp_wide_pairs,
+                                                run.mtp_tokens, run.lookup_tokens);
+    if (spec.mtp_wide_pairs && !run.mtp_wide_pairs) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5: --mtp-wide-pairs disabled while context lookup drafts "
+                           "share a round");
+    }
+    run.trail_rows = verification_rows(run.sequences, std::max(run.lookup_tokens, run.mtp_tokens),
+                                      run.mtp_wide_pairs);
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
     run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
@@ -303,6 +318,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",
                            run.trail_rows, double(memory.trail_bytes) / 1048576);
+    }
+    if (run.mtp_wide_pairs) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 MTP wide pairs enabled: two active decoders keep %u "
+                           "drafts each",
+                           run.mtp_tokens);
     }
     if (instance->executor->shared_bytes()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,

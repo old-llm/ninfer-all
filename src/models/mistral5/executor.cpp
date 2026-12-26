@@ -229,7 +229,8 @@ struct Core {
     static constexpr std::uint32_t kGraphTokens = 4;
     struct SlotGraphs {
         std::vector<DecodeGraphExecutable> plain, steered, draft;
-        DecodeGraphExecutable pair_decode, pair_verify; // this slot first, its peer second
+        // This slot first, its peer second: 1+1 tokens, 2+2 (MTP1), 3+3 (opt-in MTP2 wide pair).
+        DecodeGraphExecutable pair_decode, pair_verify, pair_verify_wide;
     };
     std::array<SlotGraphs, 2> graphs;
     // The LoRA adapters (Options::lora, kernels::Directions): their directions, factors and
@@ -2319,6 +2320,9 @@ struct Core {
                     pair = &g.pair_decode;
                 } else if (widths[0] == 2 && widths[1] == 2) {
                     pair = &g.pair_verify;
+                } else if (widths[0] == 3 && widths[1] == 3 && options.mtp_wide_pairs &&
+                           g.pair_verify_wide.ready()) {
+                    pair = &g.pair_verify_wide;
                 }
             }
             if (pair && pair->ready()) {
@@ -2590,16 +2594,27 @@ void Executor::warm_up() {
                 }
                 if (slots < 2) { continue; }
                 auto& peer = p.sequences[i ^ 1U];
-                for (const int width : {1, 2}) {
-                    const bool verify = width == 2;
-                    if (verify && options().trail_rows < 2) { continue; }
-                    // One rejected draft per sequence needs two distinct rollback rows.
+                for (const int width : {1, 2, 3}) {
+                    const bool verify = width >= 2;
+                    if (verify &&
+                        options().trail_rows < std::uint32_t(2 * (width - 1))) {
+                        continue;
+                    }
+                    if (width == 3 &&
+                        (!options().mtp_wide_pairs || options().mtp_tokens != 2)) {
+                        continue;
+                    }
+                    // width - 1 rejected drafts per sequence need that many rollback rows.
                     const std::array<typename Run::Part, 2> parts{{
                         {&seq, 0, width, verify ? p.trail_at(0) : kernels::Trail{}},
-                        {&peer, width, width, verify ? p.trail_at(seq.recurrence.bytes)
-                                                    : kernels::Trail{}},
+                        {&peer, width, width,
+                         verify ? p.trail_at(std::size_t(width - 1) * seq.recurrence.bytes)
+                                : kernels::Trail{}},
                     }};
-                    (verify ? g.pair_verify : g.pair_decode) = record([&] {
+                    DecodeGraphExecutable& graph =
+                        width == 1 ? g.pair_decode
+                        : width == 2 ? g.pair_verify : g.pair_verify_wide;
+                    graph = record([&] {
                         p.run(parts, 2 * width, limit, 2 * width, 0);
                     });
                 }

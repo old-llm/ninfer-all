@@ -2546,7 +2546,13 @@ struct SequenceCore<Instance>::Impl {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
         // The drafter's drafts a round, and a context lookup's.
-        const std::uint32_t steps        = round_drafts(decoding, model_drafts);
+        // Opt-in Mistral 5 Nano wide pairs: two active decoders keep two drafts each.
+        bool wide_pairs = false;
+        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            wide_pairs = instance.executor->options().mtp_wide_pairs && model_drafts == 2 &&
+                         lookup_drafts == 0;
+        }
+        const std::uint32_t steps        = round_drafts(decoding, model_drafts, wide_pairs);
         const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
